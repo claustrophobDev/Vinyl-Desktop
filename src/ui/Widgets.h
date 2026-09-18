@@ -51,6 +51,7 @@ inline const wchar_t* upload     = L"\xE898";
 inline const wchar_t* shield     = L"\xE83D";
 inline const wchar_t* bank       = L"\xE825";
 inline const wchar_t* apps       = L"\xECAA";
+inline const wchar_t* folder     = L"\xE838";
 inline const wchar_t* terminal   = L"\xE756";
 inline const wchar_t* paste      = L"\xE77F";
 inline const wchar_t* minimize   = L"\xE921";
@@ -97,8 +98,22 @@ void divider(Ui& ui, D2D1_RECT_F r);
 // возвращает индекс на который нажали, или -1
 void segmented(Ui& ui, D2D1_RECT_F r, const std::vector<std::wstring>& options, int selected, int baseId);
 
-// внешний вид поля ввода, сам текст рисует системный контрол поверх
-void field(Ui& ui, D2D1_RECT_F r, const std::wstring& placeholder, bool empty, bool focused, int id);
+// Состояние ввода. Системный EDIT не используем: он рисуется мимо Direct2D,
+// дерется с перерисовкой и лезет черным прямоугольником в скругленное поле.
+struct FieldEdit {
+    size_t caret = 0;
+    size_t selFrom = 0;
+    size_t selTo = 0;
+    bool caretOn = true;
+    float scrollX = 0.f;   // сдвиг текста, когда он не влезает
+};
+
+// edit не пустой - поле в фокусе, рисуем каретку и выделение
+void field(Ui& ui, D2D1_RECT_F r, const std::wstring& placeholder, const std::wstring& value,
+           int id, const FieldEdit* edit = nullptr);
+
+// куда встанет каретка, если ткнуть мышью в точку x
+size_t caretAt(Painter& p, D2D1_RECT_F r, const std::wstring& value, float scrollX, float x);
 
 // полоска прокрутки справа
 void scrollbar(Ui& ui, D2D1_RECT_F area, float contentHeight, float scroll);

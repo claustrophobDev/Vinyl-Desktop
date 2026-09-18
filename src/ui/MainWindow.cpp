@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <commdlg.h>
 
 #include <fstream>
 #include <algorithm>
@@ -37,7 +38,6 @@ static const UINT WM_VINYL_TOAST = WM_APP + 6;
 static const UINT WM_TASKBAR_CREATED = RegisterWindowMessageW(L"TaskbarCreated");
 static const UINT kTrayId = 1;
 static const UINT kTickTimer = 1;
-static const int kEditId = 4100;
 
 struct NavItem { const wchar_t* title; const wchar_t* icon; };
 static const NavItem kNav[4] = {
@@ -81,12 +81,6 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
     if (!painter_.create(hwnd_, dpi_)) return false;
     ui_.p = &painter_;
 
-    // одно поле ввода на все экраны, просто переставляем его куда надо
-    edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT,
-                            0, 0, 10, 10, hwnd_, (HMENU)(INT_PTR)kEditId, inst, nullptr);
-    if (edit_) {
-        SetWindowSubclass(edit_, &MainWindow::editProc, 1, (DWORD_PTR)this);
-    }
 
     model_.load();
     refreshCache();
@@ -143,6 +137,7 @@ ViewContext MainWindow::makeContext() {
         cachedAutostart_,
         editTarget_ == EditTarget::Add,
         editTarget_ == EditTarget::Domain,
+        editAction_, editValue_, editState_,
         scroll(), angle_, glow_, discHover_, appsLoading_
     };
 }
@@ -167,23 +162,6 @@ LRESULT CALLBACK MainWindow::wndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     }
     if (self) return self->onMessage(msg, w, l);
     return DefWindowProcW(h, msg, w, l);
-}
-
-// ловим enter и escape, обычный edit их не отдает
-LRESULT CALLBACK MainWindow::editProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
-    MainWindow* self = reinterpret_cast<MainWindow*>(data);
-    if (msg == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;
-    if (msg == WM_KEYDOWN && self != nullptr) {
-        if (w == VK_RETURN) {
-            self->closeEditor(true);
-            return 0;
-        }
-        if (w == VK_ESCAPE) {
-            self->closeEditor(false);
-            return 0;
-        }
-    }
-    return DefSubclassProc(h, msg, w, l);
 }
 
 LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
@@ -301,6 +279,13 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         if (w != kTickTimer) return 0;
         const ULONGLONG now = GetTickCount64();
         bool needRedraw = false;
+        if (editTarget_ != EditTarget::None) {
+            const bool on = ((now - caretSince_) / 530) % 2 == 0;
+            if (on != editState_.caretOn) {
+                editState_.caretOn = on;
+                needRedraw = true;
+            }
+        }
         if (tab_ == Tab::Home && vpn_ == VpnState::Running && now - lastStatsFrame_ >= 1000) {
             lastStatsFrame_ = now;
             needRedraw = true;
@@ -403,8 +388,15 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         int id = ui_.hitTest((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
         ui_.pressed = id;
         SetCapture(hwnd_);
-        if (editTarget_ != EditTarget::None && id != ActAddField && id != ActDomainField &&
-            id != ActAppSearch && id != ActServerSearch && id != ActDomainAdd && id != ActAddSubmit) {
+        if (editTarget_ != EditTarget::None && id == editAction_) {
+            // ткнули в то же поле - ставим каретку туда, куда попали
+            editState_.caret = w::caretAt(painter_, editRect_, editValue_, editState_.scrollX,
+                                          (float)GET_X_LPARAM(l));
+            editState_.selFrom = editState_.selTo = editState_.caret;
+            caretSince_ = GetTickCount64();
+            editState_.caretOn = true;
+        } else if (editTarget_ != EditTarget::None && id != ActAddField && id != ActDomainField &&
+                   id != ActAppSearch && id != ActServerSearch && id != ActDomainAdd && id != ActAddSubmit) {
             closeEditor(false);
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -426,7 +418,20 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
 
+    case WM_CHAR: {
+        if (editTarget_ == EditTarget::None) return 0;
+        // управляющие символы обрабатываются в WM_KEYDOWN
+        if (w >= 32 && w != 127) {
+            insertText(std::wstring(1, (wchar_t)w));
+            caretSince_ = GetTickCount64();
+            editState_.caretOn = true;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    }
+
     case WM_KEYDOWN:
+        if (handleEditKey(w)) { InvalidateRect(hwnd_, nullptr, FALSE); return 0; }
         if (w == VK_SPACE && tab_ == Tab::Home) { toggleVpn(); return 0; }
         if (w == VK_F5 && tab_ == Tab::Servers) { model_.refreshAll(); return 0; }
         if (w == VK_F5 && tab_ == Tab::Routes) { refreshApps(); return 0; }
@@ -440,14 +445,6 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         }
         break;
 
-    case WM_CTLCOLOREDIT: {
-        HDC dc = (HDC)w;
-        SetTextColor(dc, RGB(244, 242, 250));
-        SetBkColor(dc, RGB(7, 6, 11));
-        static HBRUSH back = CreateSolidBrush(RGB(7, 6, 11));
-        return (LRESULT)back;
-    }
-
     case WM_VINYL_TRAY: {
         if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_LBUTTONDBLCLK) {
             ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
@@ -459,14 +456,6 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
     }
 
     case WM_COMMAND: {
-        if (LOWORD(w) == kEditId && HIWORD(w) == EN_CHANGE) {
-            if (editTarget_ == EditTarget::AppSearch) appSearch_ = editorText();
-            else if (editTarget_ == EditTarget::ServerSearch) serverSearch_ = editorText();
-            else return 0;
-            scroll_[(int)tab_] = scrollTarget_[(int)tab_] = 0.f;
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return 0;
-        }
         switch (LOWORD(w)) {
         case 100: ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(hwnd_); break;
         case 101: toggleVpn(); break;
@@ -491,7 +480,6 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         KillTimer(hwnd_, kTickTimer);
         removeTray();
         painter_.discard();
-        if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; }
         PostQuitMessage(0);
         return 0;
     }
@@ -579,6 +567,7 @@ void MainWindow::updateTimer() {
     UINT interval = 0;
     if (!destroying_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
         if (tab_ == Tab::Home && vpn_ == VpnState::Running) interval = 1000;
+        if (editTarget_ != EditTarget::None) interval = 100;   // мигание каретки
         std::lock_guard<std::mutex> lock(toastMutex_);
         if (!toast_.empty()) interval = 100;
     }
@@ -623,13 +612,33 @@ void MainWindow::render() {
     }
     if (switching) painter_.popOpacity();
 
+    // длинная строка не влезает в поле, поэтому держим каретку в видимой части
+    if (editTarget_ != EditTarget::None) {
+        auto zone = std::find_if(ui_.zones.begin(), ui_.zones.end(),
+                                 [this](const Zone& item) { return item.id == editAction_; });
+        if (zone != ui_.zones.end()) {
+            editRect_ = zone->rect;
+            const float room = (editRect_.right - painter_.dp(10.f)) - (editRect_.left + painter_.dp(14.f));
+            const float caretX = painter_.measure(editValue_.substr(0, editState_.caret),
+                                                  Font::BodyLarge, 100000.f).width;
+            const float total = painter_.measure(editValue_, Font::BodyLarge, 100000.f).width;
+            float shift = editState_.scrollX;
+            if (caretX - shift > room - painter_.dp(6.f)) shift = caretX - room + painter_.dp(6.f);
+            if (caretX - shift < 0.f) shift = caretX;
+            shift = std::clamp(shift, 0.f, std::max(0.f, total - room + painter_.dp(6.f)));
+            if (shift != editState_.scrollX) {
+                editState_.scrollX = shift;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        }
+    }
+
     const float oldScroll = scroll();
     setScroll(scrollTarget_[(int)tab_]);
     // Удаление последней строки не должно оставлять экран за концом списка.
     float viewport = area.bottom - area.top - painter_.dp(tab_ == Tab::Servers ? 122.f : 62.f);
     scroll_[(int)tab_] = std::clamp(scroll(), 0.f, std::max(0.f, contentHeight_ - viewport));
     if (scroll() != oldScroll) InvalidateRect(hwnd_, nullptr, FALSE);
-    layoutEditor();
 
     drawChrome(size);
     drawToast(size);
@@ -917,8 +926,45 @@ void MainWindow::onClick(int id) {
     case ActAppSearch: openEditor(EditTarget::AppSearch, ActAppSearch, appSearch_.c_str()); break;
     case ActServerSearch: openEditor(EditTarget::ServerSearch, ActServerSearch, serverSearch_.c_str()); break;
     case ActAppsRefresh: refreshApps(); break;
+    case ActAppPick: pickApp(); break;
     default: break;
     }
+}
+
+// Игру или лаунчер в списке запущенных не поймать, если они сейчас закрыты,
+// поэтому даем выбрать .exe прямо на диске. Ядру важно только имя файла.
+void MainWindow::pickApp() {
+    wchar_t file[MAX_PATH] = {};
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = hwnd_;
+    dialog.lpstrFilter = L"Программы\0*.exe\0Все файлы\0*.*\0";
+    dialog.lpstrFile = file;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrTitle = L"Выберите программу";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&dialog)) return;
+
+    std::wstring path = file;
+    const size_t slash = path.find_last_of(L"\\/");
+    std::string exe = text::lower(text::narrow(slash == std::wstring::npos ? path : path.substr(slash + 1)));
+    if (exe.empty()) return;
+
+    const std::vector<std::string>& chosen = cached_.routing.apps;
+    if (std::find(chosen.begin(), chosen.end(), exe) != chosen.end()) {
+        say("Эта программа уже в списке");
+        return;
+    }
+    // показываем сразу, не дожидаясь обновления списка запущенных
+    if (std::none_of(apps_.begin(), apps_.end(), [&exe](const processes::Item& item) { return item.exe == exe; })) {
+        std::string label = exe;
+        const size_t dot = label.rfind('.');
+        if (dot != std::string::npos) label = label.substr(0, dot);
+        if (!label.empty()) label[0] = (char)toupper((unsigned char)label[0]);
+        apps_.push_back({ exe, text::wide(label) });
+    }
+    model_.toggleApp(exe);
+    say("Добавлено: " + exe);
 }
 
 void MainWindow::pasteFromClipboard() {
@@ -958,8 +1004,17 @@ void MainWindow::reloadLog() {
 
     std::vector<std::string> all;
     while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty()) all.push_back(line);
+        // ядро красит вывод, без чистки в журнале видны управляющие последовательности
+        std::string clean;
+        clean.reserve(line.size());
+        for (size_t i = 0; i < line.size(); i++) {
+            if (line[i] == '\x1b') {
+                while (i < line.size() && line[i] != 'm') i++;
+                continue;
+            }
+            if (line[i] != '\r') clean.push_back(line[i]);
+        }
+        if (!clean.empty()) all.push_back(clean);
     }
     size_t from = all.size() > 200 ? all.size() - 200 : 0;
     for (size_t i = all.size(); i > from; i--) {
@@ -993,64 +1048,157 @@ void MainWindow::copyLog() {
 
 // --- поле ввода ---
 
-void MainWindow::openEditor(EditTarget target, int action, const wchar_t* value) {
-    if (!edit_) return;
-    auto zone = std::find_if(ui_.zones.begin(), ui_.zones.end(),
-                             [action](const Zone& item) { return item.id == action; });
-    if (zone == ui_.zones.end()) return;
+void MainWindow::openEditor(EditTarget target, int action, const std::wstring& value) {
     editTarget_ = target;
-    editRect_ = zone->rect;
-
-    if (editFont_) DeleteObject(editFont_);
-    editFont_ = CreateFontW((int)-painter_.dp(15.f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    SendMessageW(edit_, WM_SETFONT, (WPARAM)editFont_, TRUE);
-    SendMessageW(edit_, EM_SETLIMITTEXT, target == EditTarget::Add ? 1024 * 1024 : 512, 0);
-    SetWindowTextW(edit_, value);
-
-    layoutEditor();
-    ShowWindow(edit_, SW_SHOW);
-    SetFocus(edit_);
-    SendMessageW(edit_, EM_SETSEL, 0, -1);
+    editAction_ = action;
+    editValue_ = value;
+    // как в обычном поле: открыли - весь текст выделен, первый же символ его заменит
+    editState_.caret = editValue_.size();
+    editState_.selFrom = 0;
+    editState_.selTo = editValue_.size();
+    editState_.scrollX = 0.f;
+    editState_.caretOn = true;
+    caretSince_ = GetTickCount64();
+    updateTimer();
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::layoutEditor() {
-    if (!edit_ || editTarget_ == EditTarget::None) return;
-    int action = editTarget_ == EditTarget::Add ? ActAddField : editTarget_ == EditTarget::Domain ? ActDomainField :
-                 editTarget_ == EditTarget::AppSearch ? ActAppSearch : ActServerSearch;
-    auto zone = std::find_if(ui_.zones.begin(), ui_.zones.end(),
-                             [action](const Zone& item) { return item.id == action; });
-    if (zone == ui_.zones.end()) { ShowWindow(edit_, SW_HIDE); return; }
-    editRect_ = zone->rect;
-    int pad = (int)painter_.dp(14.f);
-    int height = (int)painter_.dp(22.f);
-    int top = (int)((editRect_.top + editRect_.bottom) / 2.f) - height / 2;
-    RECT current;
-    GetWindowRect(edit_, &current);
-    MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&current), 2);
-    const int left = (int)editRect_.left + pad;
-    const int width = (int)(editRect_.right - editRect_.left) - pad * 2;
-    if (current.left != left || current.top != top || current.right - current.left != width || current.bottom - current.top != height) {
-        MoveWindow(edit_, left, top, width, height, TRUE);
+void MainWindow::syncSearch() {
+    // поиск применяется прямо по мере набора
+    if (editTarget_ == EditTarget::AppSearch) appSearch_ = editValue_;
+    else if (editTarget_ == EditTarget::ServerSearch) serverSearch_ = editValue_;
+    else return;
+    scroll_[(int)tab_] = scrollTarget_[(int)tab_] = 0.f;
+}
+
+void MainWindow::deleteSelection() {
+    if (editState_.selTo <= editState_.selFrom) return;
+    editValue_.erase(editState_.selFrom, editState_.selTo - editState_.selFrom);
+    editState_.caret = editState_.selFrom;
+    editState_.selFrom = editState_.selTo = editState_.caret;
+}
+
+void MainWindow::insertText(const std::wstring& piece) {
+    deleteSelection();
+    const size_t limit = editTarget_ == EditTarget::Add ? 100000u : 512u;
+    if (editValue_.size() + piece.size() > limit) return;
+    editValue_.insert(editState_.caret, piece);
+    editState_.caret += piece.size();
+    editState_.selFrom = editState_.selTo = editState_.caret;
+    syncSearch();
+}
+
+void MainWindow::moveCaret(int delta, bool select) {
+    const size_t before = editState_.caret;
+    if (delta < 0) editState_.caret = editState_.caret >= size_t(-delta) ? editState_.caret + delta : 0;
+    else editState_.caret = std::min(editValue_.size(), editState_.caret + size_t(delta));
+
+    if (!select) {
+        editState_.selFrom = editState_.selTo = editState_.caret;
+        return;
     }
-    if (!IsWindowVisible(edit_)) ShowWindow(edit_, SW_SHOW);
+    // тянем выделение от того края, который не двигается
+    size_t anchor = before == editState_.selFrom ? editState_.selTo : editState_.selFrom;
+    if (editState_.selTo <= editState_.selFrom) anchor = before;
+    editState_.selFrom = std::min(anchor, editState_.caret);
+    editState_.selTo = std::max(anchor, editState_.caret);
 }
 
-std::wstring MainWindow::editorText() const {
-    if (!edit_) return std::wstring();
-    int length = GetWindowTextLengthW(edit_);
-    if (length <= 0) return std::wstring();
-    std::wstring value((size_t)length + 1, L'\0');
-    GetWindowTextW(edit_, value.data(), length + 1);
-    value.resize((size_t)length);
-    return value;
+void MainWindow::copySelection(bool cut) {
+    if (editState_.selTo <= editState_.selFrom) return;
+    const std::wstring piece = editValue_.substr(editState_.selFrom, editState_.selTo - editState_.selFrom);
+    if (OpenClipboard(hwnd_)) {
+        const size_t bytes = (piece.size() + 1) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool copied = false;
+        if (memory) {
+            void* target = GlobalLock(memory);
+            if (target) {
+                memcpy(target, piece.c_str(), bytes);
+                GlobalUnlock(memory);
+                if (EmptyClipboard()) copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+            }
+            if (!copied) GlobalFree(memory);
+        }
+        CloseClipboard();
+    }
+    if (cut) {
+        deleteSelection();
+        syncSearch();
+    }
+}
+
+// true если клавишу обработали и дальше ее пускать не надо
+bool MainWindow::handleEditKey(WPARAM key) {
+    if (editTarget_ == EditTarget::None) return false;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    caretSince_ = GetTickCount64();
+    editState_.caretOn = true;
+
+    switch (key) {
+    case VK_RETURN: closeEditor(true); return true;
+    case VK_ESCAPE: closeEditor(false); return true;
+    case VK_LEFT: moveCaret(-1, shift); return true;
+    case VK_RIGHT: moveCaret(1, shift); return true;
+    case VK_HOME: moveCaret(-(int)editState_.caret, shift); return true;
+    case VK_END: moveCaret((int)(editValue_.size() - editState_.caret), shift); return true;
+    case VK_BACK:
+        if (editState_.selTo > editState_.selFrom) deleteSelection();
+        else if (editState_.caret > 0) {
+            editValue_.erase(editState_.caret - 1, 1);
+            editState_.caret--;
+            editState_.selFrom = editState_.selTo = editState_.caret;
+        }
+        syncSearch();
+        return true;
+    case VK_DELETE:
+        if (editState_.selTo > editState_.selFrom) deleteSelection();
+        else if (editState_.caret < editValue_.size()) editValue_.erase(editState_.caret, 1);
+        syncSearch();
+        return true;
+    case 'A':
+        if (!ctrl) return false;
+        editState_.selFrom = 0;
+        editState_.selTo = editValue_.size();
+        editState_.caret = editValue_.size();
+        return true;
+    case 'C':
+        if (!ctrl) return false;
+        copySelection(false);
+        return true;
+    case 'X':
+        if (!ctrl) return false;
+        copySelection(true);
+        return true;
+    case 'V': {
+        if (!ctrl) return false;
+        if (!OpenClipboard(hwnd_)) return true;
+        std::wstring piece;
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+            if (const wchar_t* locked = (const wchar_t*)GlobalLock(data)) {
+                piece = locked;
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+        // перевод строки в однострочном поле не нужен
+        if (editTarget_ != EditTarget::Add) {
+            for (wchar_t& c : piece) {
+                if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            }
+        }
+        insertText(piece);
+        return true;
+    }
+    default: return false;
+    }
 }
 
 void MainWindow::closeEditor(bool commit) {
     if (editTarget_ == EditTarget::None) return;
-    EditTarget target = editTarget_;
-    std::wstring value = editorText();
+    const EditTarget target = editTarget_;
+    const std::wstring value = editValue_;
 
     if (target == EditTarget::AppSearch) appSearch_ = value;
     if (target == EditTarget::ServerSearch) serverSearch_ = value;
@@ -1058,21 +1206,21 @@ void MainWindow::closeEditor(bool commit) {
     if (target == EditTarget::Domain) domainDraft_ = value;
 
     editTarget_ = EditTarget::None;
-    ShowWindow(edit_, SW_HIDE);
-    SetFocus(hwnd_);
+    editAction_ = ActNone;
+    editValue_.clear();
+    editState_ = w::FieldEdit{};
+    updateTimer();
 
-    if (!commit) {
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
+    if (commit) {
+        const std::string utf8 = text::narrow(value);
+        if (target == EditTarget::Add) {
+            model_.addFromText(utf8);
+            addDraft_.clear();
+        } else if (target == EditTarget::Domain && !text::trim(utf8).empty()) {
+            model_.addDomain(utf8);
+            domainDraft_.clear();
+        }
     }
-    std::string utf8 = text::narrow(value);
-    if (target == EditTarget::Add) {
-        model_.addFromText(utf8);
-    } else if (target == EditTarget::Domain && !text::trim(utf8).empty()) {
-        model_.addDomain(utf8);
-        domainDraft_.clear();
-    }
-
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

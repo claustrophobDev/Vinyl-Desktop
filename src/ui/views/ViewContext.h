@@ -38,6 +38,9 @@ struct ViewContext {
     bool autostart;
     bool editingAdd;
     bool editingDomain;
+    int editAction;                  // какое поле сейчас в фокусе, ActNone если никакое
+    const std::wstring& editValue;   // что в нем набрано
+    const w::FieldEdit& editState;   // каретка и выделение
     float scroll;
     float angle;
     float glow;

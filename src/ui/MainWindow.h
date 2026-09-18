@@ -35,7 +35,6 @@ public:
     HWND hwnd() const { return hwnd_; }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM w, LPARAM l);
-    static LRESULT CALLBACK editProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data);
 
 private:
     LRESULT onMessage(UINT msg, WPARAM w, LPARAM l);
@@ -51,6 +50,7 @@ private:
     void runVpn(bool connect);
     void applyVpnState();
     void refreshApps();
+    void pickApp();
     // продвигает анимации на прошедшее время, true если нужен следующий кадр
     bool animate();
     void updateTimer();
@@ -61,10 +61,15 @@ private:
     void setTab(Tab tab);
     void say(const std::string& message);
 
-    void openEditor(EditTarget target, int action, const wchar_t* text);
+    // поле ввода рисуем сами, системный EDIT мигал и лез прямоугольником поверх
+    void openEditor(EditTarget target, int action, const std::wstring& text);
     void closeEditor(bool commit);
-    std::wstring editorText() const;
-    void layoutEditor();
+    bool handleEditKey(WPARAM key);
+    void insertText(const std::wstring& piece);
+    void deleteSelection();
+    void moveCaret(int delta, bool select);
+    void copySelection(bool cut);
+    void syncSearch();
 
     void addTray();
     void removeTray();
@@ -82,8 +87,6 @@ private:
     void setScroll(float value);
 
     HWND hwnd_ = nullptr;
-    HWND edit_ = nullptr;
-    HFONT editFont_ = nullptr;
     HINSTANCE inst_ = nullptr;
     UINT dpi_ = 96;
 
@@ -134,6 +137,10 @@ private:
     std::wstring vpnError_;
 
     EditTarget editTarget_ = EditTarget::None;
+    int editAction_ = ActNone;
+    std::wstring editValue_;
+    w::FieldEdit editState_;
+    ULONGLONG caretSince_ = 0;
     D2D1_RECT_F editRect_ = {};
     std::wstring appSearch_;
     std::wstring serverSearch_;

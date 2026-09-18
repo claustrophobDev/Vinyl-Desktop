@@ -153,7 +153,8 @@ float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float w
     D2D1_RECT_F input = D2D1::RectF(box.left + p.dp(16.f), box.top + p.dp(16.f),
                                     box.right - p.dp(72.f), box.top + p.dp(16.f) + p.dp(w::kFieldHeight));
     if (!c.editingDomain && c.editRect != nullptr) *c.editRect = input;
-    w::field(c.ui, input, L"kinopoisk.ru", true, c.editingDomain, ActDomainField);
+    w::field(c.ui, input, L"kinopoisk.ru", c.editingDomain ? c.editValue : std::wstring(),
+             ActDomainField, c.editingDomain ? &c.editState : nullptr);
     w::circleButton(c.ui, D2D1::Point2F(box.right - p.dp(40.f), (input.top + input.bottom) / 2.f),
                     p.dp(24.f), glyph::add, ActDomainAdd, D2D1::ColorF(D2D1::ColorF::White), theme::accent);
 
@@ -200,11 +201,17 @@ float RoutesView::drawApps(ViewContext& c, D2D1_RECT_F list, float y, float widt
     y += p.dp(28.f);
 
     D2D1_RECT_F searchBox = D2D1::RectF(list.left, y, list.left + width - p.dp(58.f), y + p.dp(48.f));
-    w::field(c.ui, searchBox, c.appSearch.empty() ? L"Найти программу…" : c.appSearch,
-             c.appSearch.empty(), false, ActAppSearch);
+    const bool editingSearch = c.editAction == ActAppSearch;
+    w::field(c.ui, searchBox, L"Найти программу…", editingSearch ? c.editValue : c.appSearch,
+             ActAppSearch, editingSearch ? &c.editState : nullptr);
     w::circleButton(c.ui, D2D1::Point2F(list.left + width - p.dp(24.f), y + p.dp(24.f)), p.dp(22.f),
                     glyph::refresh, ActAppsRefresh, c.appsLoading ? theme::accentBright : theme::textSecond, theme::surface);
     y += p.dp(60.f);
+
+    // не всякую программу видно в списке: игры и лаунчеры часто не запущены в этот момент
+    D2D1_RECT_F pick = D2D1::RectF(list.left, y, list.left + width, y + p.dp(w::kButtonHeight));
+    w::secondaryButton(c.ui, pick, L"Выбрать программу на диске", glyph::folder, ActAppPick);
+    y += p.dp(w::kButtonHeight) + p.dp(16.f);
 
     std::string search = text::lower(text::narrow(c.appSearch));
     size_t found = 0;

@@ -14,7 +14,7 @@ namespace {
 // служебные процессы винды в списке только мешают
 bool boring(const std::string& exe) {
     static const char* list[] = {
-        "system", "system idle process", "registry", "smss.exe", "csrss.exe", "wininit.exe",
+        "system", "system idle process", "registry", "[system process]", "memory compression", "smss.exe", "csrss.exe", "wininit.exe",
         "services.exe", "lsass.exe", "winlogon.exe", "fontdrvhost.exe", "dwm.exe", "svchost.exe",
         "spoolsv.exe", "sihost.exe", "taskhostw.exe", "ctfmon.exe", "conhost.exe", "dllhost.exe",
         "runtimebroker.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",

@@ -57,8 +57,11 @@ int main() {
         std::wstring empty, query;
         TrafficStats stats;
         D2D1_RECT_F edit{};
+        w::FieldEdit editState;
         ViewContext context{p, ui, app, pings, refreshing, apps, logs, empty, empty, query, stats, nullptr, &edit,
-                            VpnState::Stopped, false, false, false, false, false, 0.f, 0.f, 0.f, 0.f, false};
+                            VpnState::Stopped, false, false, false, false, false,
+                            ActNone, empty, editState,
+                            0.f, 0.f, 0.f, 0.f, false};
         ServersView view;
         auto draw = [&] {
             ui.reset();

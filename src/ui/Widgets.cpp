@@ -326,18 +326,75 @@ void segmented(Ui& ui, D2D1_RECT_F r, const std::vector<std::wstring>& options, 
     }
 }
 
-void field(Ui& ui, D2D1_RECT_F r, const std::wstring& placeholder, bool empty, bool focused, int id) {
+namespace {
+
+// ширина куска строки, ею же считаем и позицию каретки
+float widthOf(Painter& p, const std::wstring& value, size_t count) {
+    if (count == 0 || value.empty()) return 0.f;
+    return p.measure(value.substr(0, std::min(count, value.size())), Font::BodyLarge, 100000.f).width;
+}
+
+} // namespace
+
+size_t caretAt(Painter& p, D2D1_RECT_F r, const std::wstring& value, float scrollX, float x) {
+    const float left = r.left + p.dp(14.f) - scrollX;
+    // идем по символам и берем тот, к чьей середине ткнули ближе
+    for (size_t i = 0; i < value.size(); i++) {
+        const float a = left + widthOf(p, value, i);
+        const float b = left + widthOf(p, value, i + 1);
+        if (x < (a + b) / 2.f) return i;
+    }
+    return value.size();
+}
+
+void field(Ui& ui, D2D1_RECT_F r, const std::wstring& placeholder, const std::wstring& value,
+           int id, const FieldEdit* edit) {
     Painter& p = *ui.p;
-    float radius = p.dp(14.f);
+    const float radius = p.dp(14.f);
+    const bool focused = edit != nullptr;
+
     p.round(r, radius, theme::background);
     p.roundBorder(r, radius, focused ? alpha(theme::accent, 0.55f)
                                      : (ui.isHot(id) ? theme::strokeStrong() : theme::stroke()));
-    if (empty && !placeholder.empty()) {
-        p.text(placeholder, Font::BodyLarge,
-               D2D1::RectF(r.left + p.dp(14.f), r.top, r.right - p.dp(10.f), r.bottom),
-               theme::textMuted, Align::Left, VAlign::Middle);
-    }
     ui.zone(r, id);
+
+    const float padding = p.dp(14.f);
+    D2D1_RECT_F inner = D2D1::RectF(r.left + padding, r.top, r.right - p.dp(10.f), r.bottom);
+    if (inner.right <= inner.left) return;
+
+    if (value.empty() && !focused) {
+        if (!placeholder.empty()) {
+            p.text(placeholder, Font::BodyLarge, inner, theme::textMuted, Align::Left, VAlign::Middle);
+        }
+        return;
+    }
+
+    // длинную строку сдвигаем, чтобы каретка оставалась на виду
+    const float shift = focused ? edit->scrollX : 0.f;
+    p.pushClip(D2D1::RectF(inner.left, r.top + 1.f, inner.right, r.bottom - 1.f));
+
+    if (focused && edit->selTo > edit->selFrom) {
+        const float from = inner.left - shift + widthOf(p, value, edit->selFrom);
+        const float to = inner.left - shift + widthOf(p, value, edit->selTo);
+        p.round(D2D1::RectF(from, r.top + p.dp(9.f), to, r.bottom - p.dp(9.f)),
+                p.dp(3.f), alpha(theme::accent, 0.35f));
+    }
+
+    if (value.empty()) {
+        if (!placeholder.empty()) {
+            p.text(placeholder, Font::BodyLarge, inner, theme::textMuted, Align::Left, VAlign::Middle);
+        }
+    } else {
+        p.text(value, Font::BodyLarge,
+               D2D1::RectF(inner.left - shift, r.top, inner.left - shift + 100000.f, r.bottom),
+               theme::text, Align::Left, VAlign::Middle);
+    }
+
+    if (focused && edit->caretOn) {
+        const float x = inner.left - shift + widthOf(p, value, edit->caret);
+        p.rect(D2D1::RectF(x, r.top + p.dp(11.f), x + p.dp(1.5f), r.bottom - p.dp(11.f)), theme::accentBright);
+    }
+    p.popClip();
 }
 
 void scrollbar(Ui& ui, D2D1_RECT_F area, float contentHeight, float scroll) {

@@ -13,13 +13,16 @@ const char* kDnsRemote = "dns-remote";
 const char* kDnsLocal = "dns-local";
 
 Json tun(const Settings& settings) {
+    // Адрес намеренно не стандартный. 172.19.0.1/30 прошит по умолчанию во всех клиентах
+    // на sing-box, и если рядом стоит такой же (Throne, Hiddify), ядро падает с
+    // "set ipv4 address: The object already exists" и туннель не поднимается.
     Json address = Json::array();
-    address.push_back("172.19.0.1/30");
-    if (settings.ipv6) address.push_back("fdfe:dcba:9876::1/126");
+    address.push_back("172.31.203.1/30");
+    if (settings.ipv6) address.push_back("fd6a:7b3c:91de::1/126");
 
     Json out = Json::object();
     out["type"] = "tun";
-    out["tag"] = "tun-in";
+    out["tag"] = "vinyl-tun";
     out["address"] = address;
     out["mtu"] = 9000;
     out["auto_route"] = true;

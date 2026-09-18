@@ -69,12 +69,14 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
     D2D1_RECT_F field = D2D1::RectF(area.left, area.top + p.dp(62.f),
                                     area.right - (c.editingAdd ? p.dp(58.f) : 0.f), area.top + p.dp(110.f));
     if (c.editingAdd) {
-        w::field(c.ui, field, L"Ссылка на подписку или ключ", true, true, ActAddField);
+        w::field(c.ui, field, L"Ссылка на подписку или ключ", c.editValue, ActAddField, &c.editState);
         w::circleButton(c.ui, D2D1::Point2F(area.right - p.dp(24.f), area.top + p.dp(86.f)), p.dp(22.f),
                         glyph::check, ActAddSubmit, theme::text, theme::accent);
     } else {
-        w::field(c.ui, field, c.serverSearch.empty() ? L"Поиск по названию, адресу или протоколу…" : c.serverSearch,
-                 c.serverSearch.empty(), false, ActServerSearch);
+        const bool editingSearch = c.editAction == ActServerSearch;
+        w::field(c.ui, field, L"Поиск по названию, адресу или протоколу…",
+                 editingSearch ? c.editValue : c.serverSearch,
+                 ActServerSearch, editingSearch ? &c.editState : nullptr);
     }
 
     D2D1_RECT_F list = D2D1::RectF(area.left, area.top + p.dp(122.f), area.right, area.bottom);
@@ -253,7 +255,7 @@ void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
     D2D1_RECT_F manual = D2D1::RectF(cx - buttonWidth / 2, paste.bottom + p.dp(12.f),
                                      cx + buttonWidth / 2, paste.bottom + p.dp(12.f) + p.dp(w::kButtonHeight));
     if (c.editingAdd) {
-        w::field(c.ui, manual, L"", false, true, ActAddField);
+        w::field(c.ui, manual, L"vless://… или ссылка на подписку", c.editValue, ActAddField, &c.editState);
         D2D1_RECT_F ok = D2D1::RectF(manual.left, manual.bottom + p.dp(12.f),
                                      manual.right, manual.bottom + p.dp(12.f) + p.dp(w::kButtonHeight));
         w::primaryButton(c.ui, ok, L"Добавить", glyph::check, ActAddSubmit);

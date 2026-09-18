@@ -17,6 +17,70 @@ BOOL WINAPI swallowCtrl(DWORD) {
     return TRUE;
 }
 
+// ядро красит вывод, в логе остаются управляющие последовательности вида ESC[31m
+std::string stripAnsi(const std::string& line) {
+    std::string out;
+    out.reserve(line.size());
+    for (size_t i = 0; i < line.size(); i++) {
+        if (line[i] == '\x1b') {
+            while (i < line.size() && line[i] != 'm') i++;
+            continue;
+        }
+        if (line[i] != '\r') out.push_back(line[i]);
+    }
+    return out;
+}
+
+// последняя строка с ошибкой из лога ядра
+std::string lastCoreError() {
+    std::ifstream in(paths::coreLogFile().c_str(), std::ios::binary | std::ios::ate);
+    if (!in) return std::string();
+    const std::streamoff size = in.tellg();
+    in.seekg(size > 8192 ? size - 8192 : 0);
+
+    std::string line;
+    std::string last;
+    while (std::getline(in, line)) {
+        std::string clean = stripAnsi(line);
+        if (clean.find("FATAL") != std::string::npos || clean.find("ERROR") != std::string::npos) {
+            last = clean;
+        }
+    }
+    return last;
+}
+
+// переводим ошибку ядра на понятный язык, иначе человеку не за что зацепиться
+std::string explainCoreError() {
+    const std::string raw = lastCoreError();
+    if (raw.find("Access is denied") != std::string::npos ||
+        raw.find("access is denied") != std::string::npos) {
+        return "Нет прав администратора. Запустите Vinyl от имени администратора";
+    }
+    if (raw.find("wintun") != std::string::npos || raw.find("Wintun") != std::string::npos) {
+        return "Рядом с программой нет wintun.dll в папке core";
+    }
+    if (raw.find("Only one usage") != std::string::npos ||
+        raw.find("address already in use") != std::string::npos) {
+        return "Порт занят другой программой, возможно уже запущен другой VPN";
+    }
+    if (raw.find("already exists") != std::string::npos) {
+        return "Адрес туннеля занят другим VPN-клиентом. Отключите его и попробуйте снова";
+    }
+    if (raw.empty()) return "Ядро не запустилось, подробности в data\\core.log";
+
+    // оставляем только текст после метки уровня
+    const size_t mark = raw.find("FATAL");
+    std::string tail = mark == std::string::npos ? raw : raw.substr(mark + 5);
+    tail = text::trim(tail);
+    // отрезаем счетчик времени вида [0000]
+    if (!tail.empty() && tail[0] == '[') {
+        const size_t close = tail.find(']');
+        if (close != std::string::npos) tail = text::trim(tail.substr(close + 1));
+    }
+    if (tail.size() > 160) tail = tail.substr(0, 160) + "…";
+    return tail.empty() ? "Ядро не запустилось, подробности в data\\core.log" : tail;
+}
+
 bool writeConfig(const std::string& config, std::string& error) {
     std::ofstream out(paths::configFile().c_str(), std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -163,8 +227,9 @@ bool VpnCore::startWithConfig(const std::string& config) {
         DWORD code = 1;
         GetExitCodeProcess(process_, &code);
         closeProcess();
-        applog::line("ядро сразу вышло с кодом " + std::to_string(code));
-        setState(VpnState::Error, "Ядро не запустилось, подробности в data\\core.log");
+        const std::string reason = explainCoreError();
+        applog::line("ядро сразу вышло с кодом " + std::to_string(code) + ": " + reason);
+        setState(VpnState::Error, reason);
         return false;
     }
 

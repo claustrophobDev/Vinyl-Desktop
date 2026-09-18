@@ -24,6 +24,7 @@ enum Action {
     ActDomainAdd,
     ActAppSearch,
     ActAppsRefresh,
+    ActAppPick,          // выбрать .exe через проводник
     ActDnsBase = 60,     // +0..2
     ActIpv6 = 64,
     ActAutoConnect,
