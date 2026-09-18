@@ -74,12 +74,10 @@ add_executable(vinyl WIN32
     res/app.rc
 )
 
-# MANIFESTUAC:NO обязателен, иначе линковщик добавит свой asInvoker и mt.exe упадет с c1010001
-target_link_options(vinyl PRIVATE
-    "/MANIFEST:EMBED"
-    "/MANIFESTINPUT:${CMAKE_CURRENT_BINARY_DIR}/app.manifest"
-    "/MANIFESTUAC:NO"
-)
+# Манифест лежит ресурсом внутри app.rc, поэтому линковщику свой делать не надо.
+# rc.exe ищет app.manifest в каталоге сборки, туда его кладет configure_file выше.
+target_include_directories(vinyl PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_options(vinyl PRIVATE "/MANIFEST:NO")
 
 target_link_libraries(vinyl PRIVATE
     vinyl_core

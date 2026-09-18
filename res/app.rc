@@ -27,3 +27,7 @@ BEGIN
         VALUE "Translation", 0x409, 1200
     END
 END
+
+// манифест вшиваем ресурсом, а не ключами линковщика: с /MANIFEST:EMBED и
+// /MANIFESTUAC:NO обертка cmake оставляет mt.exe без входных файлов (c10100a7)
+1 RT_MANIFEST "app.manifest"
