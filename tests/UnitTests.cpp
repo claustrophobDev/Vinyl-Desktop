@@ -285,6 +285,17 @@ void testLinkParser() {
     ParsedLink kcp = LinkParser::parse("vless://id@example.com:443?type=kcp");
     CHECK(!kcp.unsupported.empty());
 
+    ParsedLink anytls = LinkParser::parse("anytls://pass@example.com:443?sni=example.com#Осло");
+    EQ(anytls.outbound["type"].get<std::string>(), "anytls");
+    EQ(anytls.outbound["password"].get<std::string>(), "pass");
+    CHECK(anytls.outbound["tls"]["enabled"].get<bool>());
+
+    // у первой hysteria пароль лежит в auth, а не перед собакой
+    ParsedLink hy1 = LinkParser::parse("hysteria://example.com:443?auth=pass&upmbps=50&downmbps=200#Мадрид");
+    EQ(hy1.outbound["type"].get<std::string>(), "hysteria");
+    EQ(hy1.outbound["auth_str"].get<std::string>(), "pass");
+    EQ((long long)hy1.outbound["up_mbps"].get<int>(), 50);
+
     bool threw = false;
     try {
         LinkParser::parse("vless://@example.com:443");
@@ -325,6 +336,31 @@ void testSubscription() {
 
     Server broken;
     CHECK(!LinkParser::toServer("вообще не ссылка", "", broken));
+
+    // панель может завернуть ссылки в json, столбиком их там нет
+    std::string wrapped = R"({"subscription":{"links":["vless://id@a.tld:443?security=tls#A",)"
+                          R"("trojan://pass@b.tld:443#B"],"note":"привет"}})";
+    std::vector<Server> inJson = LinkParser::parseSubscription(wrapped, "sub-3");
+    EQ((long long)inJson.size(), 2);
+    EQ(inJson[0].host, "a.tld");
+    EQ(inJson[1].host, "b.tld");
+
+    // а v2rayN отдает готовые конфиги xray, ссылку надо собрать обратно самим
+    std::string xray = R"([{"remarks":"Токио","outbounds":[)"
+                       R"({"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"c.tld","port":8443,)"
+                       R"("users":[{"id":"11111111-2222-3333-4444-555555555555","encryption":"none","flow":"xtls-rprx-vision"}]}]},)"
+                       R"("streamSettings":{"network":"ws","security":"tls","wsSettings":{"path":"/vinyl","headers":{"Host":"cdn.c.tld"}},)"
+                       R"("tlsSettings":{"serverName":"cdn.c.tld","fingerprint":"chrome"}}},)"
+                       R"({"tag":"direct","protocol":"freedom"}]}])";
+    std::vector<Server> fromXray = LinkParser::parseSubscription(xray, "sub-4");
+    EQ((long long)fromXray.size(), 1);
+    EQ(fromXray[0].name, "Токио");
+    EQ(fromXray[0].host, "c.tld");
+    EQ((long long)fromXray[0].port, 8443);
+    Proxy proxy = LinkParser::toProxy(fromXray[0].link);
+    EQ(proxy.json["transport"]["path"].get<std::string>(), "/vinyl");
+    EQ(proxy.json["transport"]["headers"]["Host"].get<std::string>(), "cdn.c.tld");
+    EQ(proxy.json["tls"]["server_name"].get<std::string>(), "cdn.c.tld");
 }
 
 // --- конфиг для ядра ---

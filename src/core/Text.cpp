@@ -89,6 +89,40 @@ std::vector<std::string> split(const std::string& s, char sep, bool skipEmpty) {
     return out;
 }
 
+std::string toBase64(const std::string& s) {
+    static const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((s.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < s.size(); i += 3) {
+        unsigned block = (unsigned char)s[i] << 16;
+        size_t tail = s.size() - i;
+        if (tail > 1) block |= (unsigned char)s[i + 1] << 8;
+        if (tail > 2) block |= (unsigned char)s[i + 2];
+
+        out.push_back(alphabet[(block >> 18) & 0x3F]);
+        out.push_back(alphabet[(block >> 12) & 0x3F]);
+        out.push_back(tail > 1 ? alphabet[(block >> 6) & 0x3F] : '=');
+        out.push_back(tail > 2 ? alphabet[block & 0x3F] : '=');
+    }
+    return out;
+}
+
+std::string urlEncode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back((char)c);
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
 std::string urlDecode(const std::string& s) {
     if (s.find('%') == std::string::npos) return s;
     auto hex = [](char c) -> int {

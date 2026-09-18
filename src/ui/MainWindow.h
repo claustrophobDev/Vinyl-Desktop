@@ -160,4 +160,6 @@ private:
 
     bool trayAdded_ = false;
     bool tracking_ = false;
+    // где стоял курсор на последней прокрутке: после нее под ним уже другая строка
+    POINT wheelCursor_ = { -1, -1 };
 };

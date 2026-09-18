@@ -64,6 +64,12 @@ const Sample kSamples[] = {
     { "wireguard",
       "wireguard://aGVsbG8td29ybGQtcHJpdmF0ZS1rZXktc3RyaW5nMTI%3D@example.com:51820"
       "?publickey=aGVsbG8td29ybGQtcHVibGljLWtleS1zdHJpbmcxMjM%3D&address=10.7.0.2%2F32&reserved=1,2,3&mtu=1408#Amsterdam" },
+
+    { "anytls",
+      "anytls://secret-password@example.com:443?sni=example.com&insecure=1#Oslo%20NO" },
+
+    { "hysteria1",
+      "hysteria://example.com:443?auth=secret-password&peer=example.com&upmbps=50&downmbps=200&obfs=qwerty#Madrid%20ES" },
 };
 
 bool writeFile(const std::string& path, const std::string& text) {
@@ -133,6 +139,9 @@ static int checkSubscription(const std::string& url) {
 
     if (!response.ok) return 1;
 
+    // тело кладем рядом, чтобы можно было посмотреть глазами что прислала панель
+    if (writeFile("sub-body.txt", response.body)) printf("  тело сохранено: sub-body.txt\n");
+
     std::vector<Server> servers = LinkParser::parseSubscription(response.body, "test");
     printf("  разобрано серверов: %zu\n", servers.size());
     if (servers.empty()) return 1;
@@ -142,6 +151,18 @@ static int checkSubscription(const std::string& url) {
         if (!s.unsupported.empty()) bad++;
     }
     printf("  из них ядру не по зубам: %zu\n", bad);
+
+    // первый рабочий сервер сразу превращаем в конфиг, чтобы было что скормить sing-box check
+    for (const Server& s : servers) {
+        if (!s.unsupported.empty()) continue;
+        try {
+            std::string config = SingBoxConfig::build(LinkParser::toProxy(s.link), Routing(), Settings());
+            if (writeFile("sub-first.json", config)) printf("  конфиг первого сервера: sub-first.json\n");
+        } catch (const std::exception& e) {
+            printf("  конфиг не собрался: %s\n", e.what());
+        }
+        break;
+    }
 
     // пингуем первые несколько, заодно проверяем что сам пинг работает
     size_t show = servers.size() < 8 ? servers.size() : 8;

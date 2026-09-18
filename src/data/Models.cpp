@@ -9,6 +9,8 @@ const char* protocolLabel(Protocol p) {
     case Protocol::Hysteria2:   return "Hysteria2";
     case Protocol::Tuic:        return "TUIC";
     case Protocol::WireGuard:   return "WireGuard";
+    case Protocol::AnyTls:      return "AnyTLS";
+    case Protocol::Hysteria:    return "Hysteria";
     }
     return "VLESS";
 }
@@ -22,6 +24,8 @@ const char* protocolKey(Protocol p) {
     case Protocol::Hysteria2:   return "HYSTERIA2";
     case Protocol::Tuic:        return "TUIC";
     case Protocol::WireGuard:   return "WIREGUARD";
+    case Protocol::AnyTls:      return "ANYTLS";
+    case Protocol::Hysteria:    return "HYSTERIA";
     }
     return "VLESS";
 }
@@ -29,7 +33,8 @@ const char* protocolKey(Protocol p) {
 bool protocolFromKey(const std::string& key, Protocol& out) {
     static const Protocol all[] = {
         Protocol::Vless, Protocol::Vmess, Protocol::Trojan, Protocol::Shadowsocks,
-        Protocol::Hysteria2, Protocol::Tuic, Protocol::WireGuard
+        Protocol::Hysteria2, Protocol::Tuic, Protocol::WireGuard,
+        Protocol::AnyTls, Protocol::Hysteria
     };
     for (Protocol p : all) {
         if (key == protocolKey(p)) {
@@ -41,7 +46,8 @@ bool protocolFromKey(const std::string& key, Protocol& out) {
 }
 
 bool protocolIsUdp(Protocol p) {
-    return p == Protocol::Hysteria2 || p == Protocol::Tuic || p == Protocol::WireGuard;
+    return p == Protocol::Hysteria2 || p == Protocol::Tuic || p == Protocol::WireGuard ||
+           p == Protocol::Hysteria;
 }
 
 const char* appModeKey(AppMode m) {

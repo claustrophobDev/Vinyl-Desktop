@@ -1,11 +1,13 @@
 #include "core/LinkParser.h"
 
+#include <cstring>
 #include <set>
 
 #include "core/Errors.h"
 #include "core/Flags.h"
 #include "core/ProxyUri.h"
 #include "core/Text.h"
+#include "core/XrayJson.h"
 
 namespace LinkParser {
 namespace {
@@ -25,6 +27,9 @@ const Scheme kSchemes[] = {
     { "tuic",      Protocol::Tuic },
     { "wireguard", Protocol::WireGuard },
     { "wg",        Protocol::WireGuard },
+    { "anytls",    Protocol::AnyTls },
+    { "hysteria",  Protocol::Hysteria },
+    { "hy",        Protocol::Hysteria },
 };
 
 bool schemeOf(const std::string& link, Protocol& out) {
@@ -453,6 +458,47 @@ ParsedLink tuic(const std::string& link) {
     });
 }
 
+// anytls://<пароль>@<хост>:<порт>?sni=..&insecure=1
+ParsedLink anytls(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    checkAddress(u.host, u.port);
+    std::string password = text::urlDecode(u.userInfo);
+    if (password.empty()) throw LinkError("В ссылке нет пароля");
+
+    return make(Protocol::AnyTls, u.name, u.host, u.port, false, [&] {
+        Json out = outbound("anytls", u.host, u.port);
+        out["password"] = password;
+        // anytls без tls не бывает, поэтому включаем его всегда
+        out["tls"] = tls(u, u.host, true);
+        return out;
+    });
+}
+
+// старая первая hysteria, у нее пароль лежит в auth, а скорость обязательна
+ParsedLink hysteria(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    int port = (u.port >= 1 && u.port <= 65535) ? u.port : 443;
+    checkAddress(u.host, port);
+
+    return make(Protocol::Hysteria, u.name, u.host, port, false, [&] {
+        Json out = outbound("hysteria", u.host, port);
+        std::string auth = text::urlDecode(u.q({ "auth", "auth_str", "authStr" }));
+        if (auth.empty()) auth = text::urlDecode(u.userInfo);
+        if (!auth.empty()) out["auth_str"] = auth;
+
+        // в ссылке скорость в мбитах, иногда с буквами вида "50 mbps"
+        int up = text::toInt(u.q({ "upmbps", "up_mbps", "up" }), 0);
+        int down = text::toInt(u.q({ "downmbps", "down_mbps", "down" }), 0);
+        out["up_mbps"] = up > 0 ? up : 50;
+        out["down_mbps"] = down > 0 ? down : 200;
+
+        std::string obfs = u.q("obfs");
+        if (!obfs.empty() && text::lower(obfs) != "none") out["obfs"] = obfs;
+        out["tls"] = quicTls(u, u.host, nullptr);
+        return out;
+    });
+}
+
 // reserved бывает как "1,2,3" или как base64 из 3 байт
 Json reservedOf(const std::string& value) {
     if (value.empty()) return Json();
@@ -519,6 +565,32 @@ ParsedLink wireguard(const std::string& link) {
     });
 }
 
+// вытаскиваем ссылки из произвольного текста: конец ищем по пробелу и кавычкам,
+// внутри самих ссылок такие символы всегда закодированы процентами
+std::vector<std::string> scanLinks(const std::string& body) {
+    std::vector<std::string> out;
+    for (size_t at = body.find("://"); at != std::string::npos; at = body.find("://", at + 3)) {
+        size_t start = at;
+        while (start > 0) {
+            char c = body[start - 1];
+            if (!isalnum((unsigned char)c) && c != '+' && c != '-' && c != '.') break;
+            start--;
+        }
+        size_t end = at + 3;
+        while (end < body.size()) {
+            unsigned char c = (unsigned char)body[end];
+            if (c <= ' ' || c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' || c == '\\') break;
+            end++;
+        }
+        // хвостовые запятые и скобки это уже разметка вокруг ссылки, а не ее часть
+        while (end > at && strchr(",;)]}", body[end - 1]) != nullptr) end--;
+
+        std::string item = body.substr(start, end - start);
+        if (isProxyLink(item)) out.push_back(item);
+    }
+    return out;
+}
+
 } // namespace
 
 bool isProxyLink(const std::string& s) {
@@ -539,6 +611,8 @@ ParsedLink parse(const std::string& link) {
     case Protocol::Hysteria2:   return hysteria2(s);
     case Protocol::Tuic:        return tuic(s);
     case Protocol::WireGuard:   return wireguard(s);
+    case Protocol::AnyTls:      return anytls(s);
+    case Protocol::Hysteria:    return hysteria(s);
     }
     throw LinkError("Неизвестный тип ссылки");
 }
@@ -602,13 +676,26 @@ std::vector<Server> parseSubscription(const std::string& body, const std::string
 
     std::vector<Server> servers;
     std::set<std::string> seen;
+    auto take = [&](const std::string& item) {
+        Server server;
+        if (!toServer(item, subId, server)) return;
+        if (!seen.insert(server.id).second) return;
+        servers.push_back(server);
+    };
+
     for (const std::string& line : text::split(content, '\n')) {
         std::string item = text::trim(line);
-        if (!isProxyLink(item)) continue;
-        Server server;
-        if (!toServer(item, subId, server)) continue;
-        if (!seen.insert(server.id).second) continue;
-        servers.push_back(server);
+        if (isProxyLink(item)) take(item);
+    }
+
+    // Панель может отдать не столбик ссылок, а json-конфиги xray, так делает v2rayN.
+    if (servers.empty()) {
+        for (const std::string& item : XrayJson::toLinks(content)) take(item);
+    }
+    // Ну или что-то свое, где ссылки просто лежат внутри кавычек. Тогда идем по всему
+    // тексту и вынимаем все, что на ссылку похоже.
+    if (servers.empty()) {
+        for (const std::string& item : scanLinks(content)) take(item);
     }
     return servers;
 }

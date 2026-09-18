@@ -150,7 +150,8 @@ std::string build(const Proxy& proxy, const Routing& routing, const Settings& se
         dns["rules"] = dnsRules;
     }
     dns["final"] = kDnsRemote;
-    dns["strategy"] = settings.ipv6 ? "prefer_ipv4" : "ipv4_only";
+    const char* strategy = settings.ipv6 ? "prefer_ipv4" : "ipv4_only";
+    dns["strategy"] = strategy;
 
     // маршруты
     std::vector<std::string> viaProxy;
@@ -183,18 +184,19 @@ std::string build(const Proxy& proxy, const Routing& routing, const Settings& se
     privateIp["outbound"] = kDirect;
     rules.push_back(privateIp);
 
+    // Прямые маршруты идут до отсечки ipv6, иначе рф-сайт с AAAA-записью попадал под
+    // reject и браузер показывал обрыв соединения вместо страницы.
+    if (!directDomains.empty()) rules.push_back(domainRule(directDomains, kDirect));
+    if (!viaDirect.empty()) rules.push_back(processRule(viaDirect, kDirect));
+    if (!viaProxy.empty()) rules.push_back(processRule(viaProxy, LinkParser::kProxyTag));
+
     if (!settings.ipv6) {
-        // ipv6 все равно заворачиваем в туннель чтобы не было утечки, но сразу режем
-        // иначе браузер долго тупит на таймаутах прежде чем пойти по ipv4
+        // остаток ipv6 режем сразу: иначе браузер долго ждет таймаута, прежде чем пойти по ipv4
         Json noIpv6 = Json::object();
         noIpv6["ip_version"] = 6;
         noIpv6["action"] = "reject";
         rules.push_back(noIpv6);
     }
-
-    if (!directDomains.empty()) rules.push_back(domainRule(directDomains, kDirect));
-    if (!viaDirect.empty()) rules.push_back(processRule(viaDirect, kDirect));
-    if (!viaProxy.empty()) rules.push_back(processRule(viaProxy, LinkParser::kProxyTag));
 
     Json route = Json::object();
     route["rules"] = rules;
@@ -202,7 +204,12 @@ std::string build(const Proxy& proxy, const Routing& routing, const Settings& se
     route["final"] = viaProxy.empty() ? LinkParser::kProxyTag : kDirect;
     // ядро само находит настоящий сетевой интерфейс, иначе его собственный трафик уйдет в свой же туннель
     route["auto_detect_interface"] = true;
-    route["default_domain_resolver"] = kDnsLocal;
+    // strategy тут повторяет dns.strategy: в 1.14 старое поле еще читается, но именно этим
+    // ядро решает какие адреса брать при разборе доменов в правилах
+    Json resolver = Json::object();
+    resolver["server"] = kDnsLocal;
+    resolver["strategy"] = strategy;
+    route["default_domain_resolver"] = resolver;
 
     Json log = Json::object();
     log["level"] = "warn";

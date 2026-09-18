@@ -71,7 +71,9 @@ public:
     D2D1_SIZE_F measure(const std::wstring& s, Font font, float maxWidth);
 
     // полупрозрачный слой: им гасим содержимое при смене вкладки
-    void pushOpacity(float opacity);
+    // bounds ограничивает область слоя: на весь экран d2d каждый кадр заводит целую копию
+    // поверхности, и на переходе между вкладками из-за этого терялись кадры
+    void pushOpacity(float opacity, D2D1_RECT_F bounds);
     void popOpacity();
 
     // прокрутка и обрезка

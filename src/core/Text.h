@@ -25,9 +25,12 @@ std::vector<std::string> split(const std::string& s, char sep, bool skipEmpty = 
 
 // свой декодер, стандартный меняет + на пробел и ломает пароли
 std::string urlDecode(const std::string& s);
+// обратно: имена серверов с эмодзи и пробелами надо чем-то закодировать
+std::string urlEncode(const std::string& s);
 
 // base64 бывает обычный и url-safe, с = на конце и без. false если это вообще не base64
 bool fromBase64(const std::string& s, std::string& out);
+std::string toBase64(const std::string& s);
 
 // первые 10 байт sha1 в hex, для id серверов
 std::string sha1Short(const std::string& s);

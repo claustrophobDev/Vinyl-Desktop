@@ -392,11 +392,11 @@ D2D1_SIZE_F Painter::measure(const std::wstring& s, Font font, float maxWidth) {
     return item ? item->size : D2D1::SizeF(0, 0);
 }
 
-void Painter::pushOpacity(float opacity) {
+void Painter::pushOpacity(float opacity, D2D1_RECT_F bounds) {
     if (!rt_) return;
     // слой создаем один раз и переиспользуем: на ID2D1RenderTarget без него PushLayer не умеет
     if (!layer_ && FAILED(rt_->CreateLayer(nullptr, layer_.GetAddressOf()))) return;
-    rt_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr,
+    rt_->PushLayer(D2D1::LayerParameters(bounds, nullptr,
                                          D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(),
                                          std::clamp(opacity, 0.f, 1.f)),
                    layer_.Get());

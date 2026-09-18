@@ -36,6 +36,7 @@ add_library(vinyl_core STATIC
     src/core/ProxyUri.cpp
     src/core/LinkParser.cpp
     src/core/SingBoxConfig.cpp
+    src/core/XrayJson.cpp
     src/data/Models.cpp
     src/data/Storage.cpp
     src/ui/Format.cpp

@@ -5,7 +5,7 @@
 
 // внутри везде utf-8, в wstring переводим только на границе с winapi
 
-enum class Protocol { Vless, Vmess, Trojan, Shadowsocks, Hysteria2, Tuic, WireGuard };
+enum class Protocol { Vless, Vmess, Trojan, Shadowsocks, Hysteria2, Tuic, WireGuard, AnyTls, Hysteria };
 
 const char* protocolLabel(Protocol p);
 // имя для json, чтобы файл состояния читался так же как на телефоне

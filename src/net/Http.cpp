@@ -97,6 +97,76 @@ bool wait(Pending& pending, const std::atomic<bool>* cancel, Clock::time_point d
     return true;
 }
 
+// Прокси из настроек винды берем сами, один раз за запуск. Автопоиск (WPAD) в WinHTTP
+// умеет висеть по 20 секунд, если в сети нет wpad-сервера, и подписка успевала отвалиться
+// по таймауту на ровном месте: с ним панель отвечала 4-18 секунд, без него 0.7.
+struct ProxyConfig {
+    bool use = false;
+    std::wstring server;
+    std::wstring bypass;
+};
+
+const ProxyConfig& windowsProxy() {
+    static const ProxyConfig config = [] {
+        ProxyConfig out;
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie = {};
+        if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+            if (ie.lpszProxy && *ie.lpszProxy) {
+                out.use = true;
+                out.server = ie.lpszProxy;
+                if (ie.lpszProxyBypass) out.bypass = ie.lpszProxyBypass;
+            }
+            if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+            if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+            if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+        }
+        return out;
+    }();
+    return config;
+}
+
+// Панели с привязкой к устройству (Remnawave и похожие) без этих заголовков отдают не
+// список серверов, а две заглушки с текстом "включите HWID". Идентификатор берем из
+// реестра, он не меняется от перезапуска и не привязан к папке с программой.
+std::wstring deviceId() {
+    std::string seed;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {
+        wchar_t value[128] = {};
+        DWORD size = sizeof(value);
+        DWORD type = 0;
+        if (RegQueryValueExW(key, L"MachineGuid", nullptr, &type, reinterpret_cast<BYTE*>(value), &size) == ERROR_SUCCESS &&
+            type == REG_SZ) {
+            seed = text::narrow(value);
+        }
+        RegCloseKey(key);
+    }
+    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD nameSize = MAX_COMPUTERNAME_LENGTH + 1;
+    if (GetComputerNameW(name, &nameSize)) seed += "|" + text::narrow(name);
+    if (text::trim(seed).empty()) seed = "vinyl-desktop";
+    return text::wide("vinyl-" + text::sha1Short(seed));
+}
+
+std::wstring extraHeaders() {
+    static const std::wstring headers = [] {
+        wchar_t model[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+        if (!GetComputerNameW(model, &size)) wcscpy_s(model, L"PC");
+        std::wstring out = L"x-hwid: " + deviceId() + L"\r\n";
+        out += L"x-device-os: Windows\r\n";
+        out += L"x-ver-os: 11\r\n";
+        out += L"x-device-model: ";
+        out += model;
+        out += L"\r\n";
+        // без него часть панелей отдает html-страницу вместо текста подписки
+        out += L"accept: text/plain, */*\r\n";
+        return out;
+    }();
+    return headers;
+}
+
 std::string headerValue(HINTERNET request, const wchar_t* name) {
     DWORD size = 0;
     WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, WINHTTP_NO_OUTPUT_BUFFER, &size, WINHTTP_NO_HEADER_INDEX);
@@ -143,11 +213,19 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
 
     const bool local = _wcsicmp(host.c_str(), L"localhost") == 0 || host == L"127.0.0.1" ||
                        host == L"::1" || host == L"[::1]";
-    Handle session(WinHttpOpen(kUserAgent, local ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    Handle session(WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
     if (!session.value) {
         out.error = "Не поднялась сетевая сессия";
         return out;
+    }
+    const ProxyConfig& proxy = windowsProxy();
+    if (proxy.use && !local) {
+        WINHTTP_PROXY_INFO info = {};
+        info.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+        info.lpszProxy = const_cast<wchar_t*>(proxy.server.c_str());
+        if (!proxy.bypass.empty()) info.lpszProxyBypass = const_cast<wchar_t*>(proxy.bypass.c_str());
+        WinHttpSetOption(session.value, WINHTTP_OPTION_PROXY, &info, sizeof(info));
     }
     const int timeout = std::max(timeoutMs, 1);
     WinHttpSetTimeouts(session.value, timeout, timeout, timeout, timeout);
@@ -168,6 +246,11 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
     if (!request.value) {
         out.error = "Не получилось отправить запрос";
         return out;
+    }
+    if (!local) {
+        const std::wstring& extra = extraHeaders();
+        WinHttpAddRequestHeaders(request.value, extra.c_str(), static_cast<DWORD>(extra.size()),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
     // Отмена закрывает асинхронный запрос. Буфер живет до последнего колбека,

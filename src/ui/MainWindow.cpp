@@ -35,6 +35,7 @@ static const UINT WM_VINYL_MODEL = WM_APP + 3;
 static const UINT WM_VINYL_VPN_DONE = WM_APP + 4;
 static const UINT WM_VINYL_APPS = WM_APP + 5;
 static const UINT WM_VINYL_TOAST = WM_APP + 6;
+static const UINT WM_VINYL_LOG = WM_APP + 7;
 static const UINT WM_TASKBAR_CREATED = RegisterWindowMessageW(L"TaskbarCreated");
 static const UINT kTrayId = 1;
 static const UINT kTickTimer = 1;
@@ -302,6 +303,14 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
 
+    case WM_VINYL_LOG: {
+        if (tab_ == Tab::Settings) {
+            reloadLog();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    }
+
     case WM_VINYL_STATE: {
         applyVpnState();
         return 0;
@@ -355,6 +364,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
             TrackMouseEvent(&tme);
             tracking_ = true;
         }
+        wheelCursor_.x = -1;
         int id = ui_.hitTest((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
         if (id != ui_.hot) {
             ui_.hot = id;
@@ -367,6 +377,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
 
     case WM_MOUSELEAVE: {
         tracking_ = false;
+        wheelCursor_.x = -1;
         ui_.hot = ActNone;
         ui_.pressed = ActNone;
         updateTimer();
@@ -378,7 +389,17 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         if (tab_ == Tab::Home) return 0;
         int delta = GET_WHEEL_DELTA_WPARAM(w);
         if (editTarget_ == EditTarget::Domain) closeEditor(false);
-        setScroll(scrollTarget_[(int)tab_] - delta * painter_.dp(0.6f));
+        // сколько строк за щелчок, спрашиваем у винды: у кого-то в настройках мыши стоит свое
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        if (lines == 0) lines = 3;
+        if (lines > 20) lines = 20;   // при "на экран" винда присылает огромное число
+        const float step = painter_.dp(24.f) * float(lines);
+        setScroll(scrollTarget_[(int)tab_] - float(delta) / float(WHEEL_DELTA) * step);
+        // под курсором теперь другая строка, иначе подсветка остается висеть на старой
+        POINT cursor = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        ScreenToClient(hwnd_, &cursor);
+        wheelCursor_ = cursor;
         updateTimer();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
@@ -548,8 +569,9 @@ bool MainWindow::animate() {
     approach(glow_, running ? 1.f : starting ? 0.6f : 0.f, 6.f, 0.002f);
     approach(navPosition_, float(tab_), 18.f, 0.001f);
     approach(discHover_, ui_.hot == ActConnect ? 1.f : 0.f, 16.f, 0.002f);
-    approach(scroll_[(int)tab_], scrollTarget_[(int)tab_], 22.f, 0.25f);
-    approach(tabFade_, 1.f, 16.f, 0.004f);
+    // помедленнее, чем было: иначе щелчок колеса успевает доехать до следующего и прокрутка идет ступеньками
+    approach(scroll_[(int)tab_], scrollTarget_[(int)tab_], 17.f, 0.15f);
+    approach(tabFade_, 1.f, 21.f, 0.004f);
 
     bool hasToast = false;
     {
@@ -581,6 +603,7 @@ void MainWindow::render() {
     if (IsIconic(hwnd_)) return;
     if (!painter_.ready() && !painter_.create(hwnd_, dpi_)) return;
 
+
     const bool moving = animate();
 
     ui_.reset();
@@ -598,10 +621,11 @@ void MainWindow::render() {
     // при смене вкладки содержимое всплывает снизу и проявляется, иначе оно подменяется рывком
     const bool switching = tabFade_ < 0.999f;
     if (switching) {
-        const float lift = (1.f - tabFade_) * painter_.dp(18.f);
+        const float lift = (1.f - tabFade_) * painter_.dp(14.f);
         area.top += lift;
         area.bottom += lift;
-        painter_.pushOpacity(tabFade_);
+        // слой держим ровно по области содержимого, весь экран копировать незачем
+        painter_.pushOpacity(tabFade_, D2D1::RectF(area.left, 0.f, size.width, size.height));
     }
     ViewContext context = makeContext();
     switch (tab_) {
@@ -639,6 +663,15 @@ void MainWindow::render() {
     float viewport = area.bottom - area.top - painter_.dp(tab_ == Tab::Servers ? 122.f : 62.f);
     scroll_[(int)tab_] = std::clamp(scroll(), 0.f, std::max(0.f, contentHeight_ - viewport));
     if (scroll() != oldScroll) InvalidateRect(hwnd_, nullptr, FALSE);
+
+    // после прокрутки под курсором уже другая строка, иначе подсветка висит на старой
+    if (wheelCursor_.x >= 0) {
+        int id = ui_.hitTest((float)wheelCursor_.x, (float)wheelCursor_.y);
+        if (id != ui_.hot) {
+            ui_.hot = id;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
 
     drawChrome(size);
     drawToast(size);
@@ -807,12 +840,14 @@ void MainWindow::setTab(Tab tab) {
     if (tab_ == tab) return;
     closeEditor(false);
     tab_ = tab;
-    tabFade_ = 0.f;
+    // не с нуля: на первых кадрах содержимое было бы совсем прозрачным и мигало пустотой
+    tabFade_ = 0.45f;
     ui_.zones.clear();
     ui_.hot = ActNone;
     ui_.pressed = ActNone;
     if (tab == Tab::Routes) refreshApps();
-    if (tab == Tab::Settings) reloadLog();
+    // журнал читаем с диска не сразу: пусть сначала уйдет первый кадр перехода
+    if (tab == Tab::Settings) PostMessageW(hwnd_, WM_VINYL_LOG, 0, 0);
     updateTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
