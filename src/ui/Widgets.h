@@ -55,21 +55,28 @@ inline const wchar_t* folder     = L"\xE838";
 inline const wchar_t* terminal   = L"\xE756";
 inline const wchar_t* paste      = L"\xE77F";
 inline const wchar_t* minimize   = L"\xE921";
+inline const wchar_t* maximize   = L"\xE922";
+inline const wchar_t* restore    = L"\xE923";
 inline const wchar_t* stopwatch  = L"\xE916";
 } // namespace glyph
 
 namespace w {
 
 // размеры как в мобильной верстке
-const float kCardRadius = 24.f;
-const float kRowRadius = 20.f;
-const float kButtonRadius = 18.f;
+const float kCardRadius = 22.f;
+const float kRowRadius = 18.f;
+const float kButtonRadius = 16.f;
 const float kButtonHeight = 54.f;
 const float kFieldHeight = 48.f;
 const float kAvatar = 44.f;
 
 D2D1_COLOR_F alpha(const D2D1_COLOR_F& color, float a);
 D2D1_RECT_F inset(D2D1_RECT_F r, float dx, float dy);
+// t = 0 отдает первый цвет, 1 второй
+D2D1_COLOR_F mix(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b, float t);
+// тень, заливка сверху вниз и светлая кромка - из этого собраны все карточки и кнопки
+void surface(Painter& p, D2D1_RECT_F r, float radius, const D2D1_COLOR_F& top, const D2D1_COLOR_F& bottom,
+             const D2D1_COLOR_F& edge, float shadowSpread, float shadowAlpha);
 
 void card(Ui& ui, D2D1_RECT_F r);
 // карточка на которую можно нажать, подсвечивается под мышкой

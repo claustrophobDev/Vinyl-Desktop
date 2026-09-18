@@ -4,6 +4,7 @@
 enum Action {
     ActNone = -1,
     ActMinimize = 1,
+    ActMaximize,
     ActCloseWindow,
     ActConnect,
     ActNavBase,          // +0..3 вкладки

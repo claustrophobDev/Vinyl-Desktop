@@ -99,9 +99,14 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
             p.text(L"Сервер с наименьшим пингом", Font::BodyMedium,
                    D2D1::RectF(row.left + p.dp(64.f), middle + p.dp(2.f), row.right - p.dp(40.f), row.bottom),
                    theme::textMuted, Align::Left, VAlign::Top);
-            if (selected) p.text(glyph::check, Font::Icon,
-                   D2D1::RectF(row.right - p.dp(38.f), row.top, row.right - p.dp(14.f), row.bottom),
-                   theme::accentBright, Align::Center, VAlign::Middle);
+            if (selected) {
+                D2D1_POINT_2F at = D2D1::Point2F(row.right - p.dp(27.f), middle);
+                p.glow(at, p.dp(20.f), theme::accent, 0.30f);
+                p.circleGradient(at, p.dp(11.f), theme::accentCool, theme::accentWarm);
+                p.text(glyph::check, Font::Icon,
+                       D2D1::RectF(at.x - p.dp(11.f), at.y - p.dp(11.f), at.x + p.dp(11.f), at.y + p.dp(11.f)),
+                       D2D1::ColorF(0xFFFFFF), Align::Center, VAlign::Middle);
+            }
         }
         y = row.bottom + p.dp(8.f);
     }
@@ -131,17 +136,32 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
         if (sub.totalBytes > 0) {
             const double used = static_cast<double>(sub.uploadBytes) + static_cast<double>(sub.downloadBytes);
             const float part = static_cast<float>(std::clamp(used / static_cast<double>(sub.totalBytes), 0.0, 1.0));
-            D2D1_RECT_F track = D2D1::RectF(list.left + p.dp(6.f), y, list.right - p.dp(16.f), y + p.dp(4.f));
-            p.round(track, p.dp(2.f), theme::surfaceHigh);
-            if (part > 0) p.round(D2D1::RectF(track.left, track.top, track.left + (track.right - track.left) * part, track.bottom),
-                                  p.dp(2.f), part > 0.9f ? theme::danger : theme::accent);
             const auto usedBytes = static_cast<long long>(std::min(used, static_cast<double>(LLONG_MAX / 2)));
+            const bool low = part > 0.9f;
+
             std::wstring infoLine = fmt::bytes(usedBytes) + L" из " + fmt::bytes(sub.totalBytes);
             if (sub.expireAt > 0) infoLine += L" · до " + fmt::date(sub.expireAt);
             p.text(infoLine, Font::BodyMedium,
-                   D2D1::RectF(track.left, track.bottom + p.dp(4.f), track.right, track.bottom + p.dp(22.f)),
+                   D2D1::RectF(list.left + p.dp(46.f), y - p.dp(4.f), list.right - p.dp(70.f), y + p.dp(14.f)),
                    theme::textSecond, Align::Left, VAlign::Middle);
-            y = track.bottom + p.dp(26.f);
+            p.text(std::to_wstring((int)(part * 100.f + 0.5f)) + L"%", Font::LabelMedium,
+                   D2D1::RectF(list.right - p.dp(70.f), y - p.dp(4.f), list.right - p.dp(16.f), y + p.dp(14.f)),
+                   low ? theme::danger : theme::textMuted, Align::Right, VAlign::Middle);
+
+            // полоска расхода трафика: с градиентом и подсветкой видно, когда пакет кончается
+            D2D1_RECT_F track = D2D1::RectF(list.left + p.dp(46.f), y + p.dp(20.f),
+                                            list.right - p.dp(16.f), y + p.dp(26.f));
+            p.round(track, p.dp(3.f), theme::backgroundDeep);
+            p.roundBorder(track, p.dp(3.f), theme::stroke());
+            if (part > 0.f) {
+                const float end = track.left + std::max(p.dp(6.f), (track.right - track.left) * part);
+                D2D1_RECT_F fill = D2D1::RectF(track.left, track.top, end, track.bottom);
+                p.glow(D2D1::Point2F(end, (track.top + track.bottom) / 2.f), p.dp(16.f),
+                       low ? theme::danger : theme::accent, 0.45f);
+                p.roundGradient(fill, p.dp(3.f), low ? theme::danger : theme::accentCool,
+                                low ? theme::warning : theme::accentWarm, Grad::Horizontal);
+            }
+            y = track.bottom + p.dp(16.f);
         }
         drawRows(indexes);
         y += p.dp(6.f);
@@ -167,20 +187,31 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
 float ServersView::drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, const std::wstring& title,
                                    const std::wstring& info, int subIndex) {
     Painter& p = c.p;
-    D2D1_RECT_F header = D2D1::RectF(area.left + p.dp(6.f), y, area.right - p.dp(10.f), y + p.dp(52.f));
+    D2D1_RECT_F header = D2D1::RectF(area.left + p.dp(4.f), y, area.right - p.dp(10.f), y + p.dp(58.f));
+    const float cy = (header.top + header.bottom) / 2.f;
 
+    // квадратик с первой буквой: подписки в списке различаются с одного взгляда
+    D2D1_RECT_F mark = D2D1::RectF(header.left, cy - p.dp(15.f), header.left + p.dp(30.f), cy + p.dp(15.f));
+    p.roundGradient(mark, p.dp(10.f), alpha(theme::accent, 0.26f), alpha(theme::accentDeep, 0.10f), Grad::Vertical);
+    p.roundBorder(mark, p.dp(10.f), alpha(theme::accent, 0.26f));
+    if (subIndex >= 0) {
+        p.text(title.substr(0, 1), Font::TitleMedium, mark, theme::accentBright, Align::Center, VAlign::Middle);
+    } else {
+        p.text(glyph::add, Font::Icon, mark, theme::accentBright, Align::Center, VAlign::Middle);
+    }
+
+    const float left = header.left + p.dp(42.f);
     p.text(title, Font::TitleLarge,
-           D2D1::RectF(header.left, header.top + p.dp(10.f), header.right - p.dp(90.f), header.top + p.dp(32.f)),
+           D2D1::RectF(left, header.top + p.dp(12.f), header.right - p.dp(96.f), header.top + p.dp(34.f)),
            theme::text, Align::Left, VAlign::Middle);
     p.text(info, Font::BodyMedium,
-           D2D1::RectF(header.left, header.top + p.dp(30.f), header.right - p.dp(90.f), header.bottom),
+           D2D1::RectF(left, header.top + p.dp(33.f), header.right - p.dp(96.f), header.bottom - p.dp(4.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
 
     if (subIndex >= 0) {
-        float hcy = (header.top + header.bottom) / 2.f;
-        w::circleButton(c.ui, D2D1::Point2F(header.right - p.dp(56.f), hcy), p.dp(16.f),
+        w::circleButton(c.ui, D2D1::Point2F(header.right - p.dp(58.f), cy), p.dp(17.f),
                         glyph::refresh, ActSubRefresh + subIndex, theme::textSecond, theme::surface);
-        w::circleButton(c.ui, D2D1::Point2F(header.right - p.dp(18.f), hcy), p.dp(16.f),
+        w::circleButton(c.ui, D2D1::Point2F(header.right - p.dp(18.f), cy), p.dp(17.f),
                         glyph::trash, ActSubDelete + subIndex, theme::textSecond, theme::surface);
     }
     return header.bottom;
@@ -189,56 +220,71 @@ float ServersView::drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, co
 void ServersView::drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, int index,
                           bool selected, int ping) {
     Painter& p = c.p;
-    bool broken = !server.unsupported.empty();
+    const bool broken = !server.unsupported.empty();
     w::cardButton(c.ui, r, ActServerBase + index, selected);
 
-    float cy = (r.top + r.bottom) / 2.f;
-    w::flagAvatar(c.ui, D2D1::Point2F(r.left + p.dp(34.f), cy), p.dp(16.f), server.flag, broken);
+    const float cy = (r.top + r.bottom) / 2.f;
+    w::flagAvatar(c.ui, D2D1::Point2F(r.left + p.dp(36.f), cy), p.dp(16.f), server.flag, broken);
 
-    float left = r.left + p.dp(64.f);
+    const float left = r.left + p.dp(68.f);
     float right = r.right - p.dp(16.f);
 
-    D2D1_RECT_F del = D2D1::RectF(right - p.dp(28.f), cy - p.dp(14.f), right, cy + p.dp(14.f));
-    bool overRow = c.ui.isHot(ActServerBase + index) || c.ui.isHot(ActServerDelete + index);
+    D2D1_RECT_F del = D2D1::RectF(right - p.dp(30.f), cy - p.dp(15.f), right, cy + p.dp(15.f));
+    const bool overRow = c.ui.isHot(ActServerBase + index) || c.ui.isHot(ActServerDelete + index);
     if (overRow) {
+        const bool overDel = c.ui.isHot(ActServerDelete + index);
+        if (overDel) p.round(del, p.dp(9.f), alpha(theme::danger, 0.16f));
         p.text(glyph::trash, Font::Icon, del,
-               c.ui.isHot(ActServerDelete + index) ? theme::danger : theme::textMuted,
-               Align::Center, VAlign::Middle);
+               overDel ? theme::danger : theme::textMuted, Align::Center, VAlign::Middle);
         c.ui.zone(del, ActServerDelete + index);
-        right -= p.dp(36.f);
+        right -= p.dp(38.f);
     }
     if (selected) {
+        D2D1_POINT_2F at = D2D1::Point2F(right - p.dp(11.f), cy);
+        p.glow(at, p.dp(20.f), theme::accent, 0.30f);
+        p.circleGradient(at, p.dp(11.f), theme::accentCool, theme::accentWarm);
         p.text(glyph::check, Font::Icon,
-               D2D1::RectF(right - p.dp(24.f), cy - p.dp(12.f), right, cy + p.dp(12.f)),
-               theme::accentBright, Align::Center, VAlign::Middle);
+               D2D1::RectF(at.x - p.dp(11.f), at.y - p.dp(11.f), at.x + p.dp(11.f), at.y + p.dp(11.f)),
+               D2D1::ColorF(0xFFFFFF), Align::Center, VAlign::Middle);
         right -= p.dp(32.f);
     }
     if (!broken) {
         w::pingBadge(c.ui, D2D1::Point2F(right, cy), ping);
-        right -= w::pingWidth(p, ping) + p.dp(10.f);
+        right -= w::pingWidth(p, ping) + p.dp(12.f);
     }
 
     p.text(text::wide(server.name), Font::TitleMedium,
-           D2D1::RectF(left, r.top + p.dp(10.f), right, cy + p.dp(1.f)),
+           D2D1::RectF(left, r.top + p.dp(11.f), right, cy + p.dp(1.f)),
            broken ? theme::textMuted : theme::text, Align::Left, VAlign::Bottom);
 
-    std::wstring label = text::wide(protocolLabel(server.protocol));
-    w::chip(c.ui, D2D1::Point2F(left, cy + p.dp(15.f)), label, broken ? theme::textMuted : theme::accentBright);
+    const std::wstring label = text::wide(protocolLabel(server.protocol));
+    w::chip(c.ui, D2D1::Point2F(left, cy + p.dp(16.f)), label,
+            broken ? theme::textMuted : theme::accentBright);
 
-    std::wstring tail = broken ? text::wide(server.unsupported) : text::wide(server.host);
+    const std::wstring tail = broken ? text::wide(server.unsupported) : text::wide(server.host);
     p.text(tail, Font::BodyMedium,
-           D2D1::RectF(left + w::chipWidth(p, label) + p.dp(8.f), cy + p.dp(4.f), right, r.bottom - p.dp(6.f)),
+           D2D1::RectF(left + w::chipWidth(p, label) + p.dp(9.f), cy + p.dp(5.f), right, r.bottom - p.dp(6.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
 }
 
 void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
     Painter& p = c.p;
-    float cx = (area.left + area.right) / 2.f;
-    float cy = (area.top + area.bottom) / 2.f;
+    const float cx = (area.left + area.right) / 2.f;
+    const float cy = (area.top + area.bottom) / 2.f;
 
-    p.circleGradient(D2D1::Point2F(cx, cy - p.dp(90.f)), p.dp(44.f),
-                     alpha(theme::accentBright, 0.35f), alpha(theme::accentDeep, 0.25f));
-    p.circle(D2D1::Point2F(cx, cy - p.dp(90.f)), p.dp(12.f), theme::background);
+    // вместо голого кружка рисуем ту же пластинку, что и на главной, только маленькую
+    const D2D1_POINT_2F disc = D2D1::Point2F(cx, cy - p.dp(96.f));
+    const float radius = p.dp(46.f);
+    p.glow(disc, radius * 2.2f, theme::accent, 0.22f);
+    p.shadow(D2D1::RectF(disc.x - radius, disc.y - radius, disc.x + radius, disc.y + radius),
+             radius, p.dp(18.f), 0.5f, p.dp(6.f));
+    p.circleGradient(disc, radius, D2D1::ColorF(0x241F36), D2D1::ColorF(0x07060C));
+    for (int i = 0; i < 5; i++) {
+        p.ring(disc, radius * (0.52f + i * 0.09f), D2D1::ColorF(0xFFFFFF, i % 2 ? 0.05f : 0.08f), 0.8f);
+    }
+    p.ring(disc, radius - 0.75f, D2D1::ColorF(0xFFFFFF, 0.12f), 1.2f);
+    p.circleGradient(disc, radius * 0.38f, theme::accent, theme::accentDeep);
+    p.circle(disc, radius * 0.08f, theme::background);
 
     p.text(L"Пока пусто", Font::TitleLarge,
            D2D1::RectF(area.left, cy - p.dp(34.f), area.right, cy - p.dp(6.f)),
@@ -247,9 +293,9 @@ void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
            Font::BodyLarge, D2D1::RectF(area.left, cy - p.dp(4.f), area.right, cy + p.dp(24.f)),
            theme::textMuted, Align::Center, VAlign::Middle);
 
-    float buttonWidth = p.dp(280.f);
-    D2D1_RECT_F paste = D2D1::RectF(cx - buttonWidth / 2, cy + p.dp(44.f),
-                                    cx + buttonWidth / 2, cy + p.dp(44.f) + p.dp(w::kButtonHeight));
+    const float buttonWidth = p.dp(300.f);
+    D2D1_RECT_F paste = D2D1::RectF(cx - buttonWidth / 2, cy + p.dp(46.f),
+                                    cx + buttonWidth / 2, cy + p.dp(46.f) + p.dp(w::kButtonHeight));
     w::primaryButton(c.ui, paste, L"Вставить из буфера", glyph::paste, ActPaste);
 
     D2D1_RECT_F manual = D2D1::RectF(cx - buttonWidth / 2, paste.bottom + p.dp(12.f),

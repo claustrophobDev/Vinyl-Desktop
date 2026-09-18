@@ -31,6 +31,8 @@ enum class Font {
 
 enum class Align { Left, Center, Right };
 enum class VAlign { Top, Middle, Bottom };
+// куда льется градиент внутри фигуры
+enum class Grad { Horizontal, Vertical, Diagonal };
 
 // обертка над Direct2D: держит цель отрисовки, кисти и шрифты
 class Painter {
@@ -52,7 +54,14 @@ public:
     void rect(D2D1_RECT_F r, const D2D1_COLOR_F& color);
     void round(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& color);
     void roundBorder(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& color, float width = 1.0f);
-    void roundGradient(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to);
+    void roundGradient(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to,
+                       Grad dir = Grad::Horizontal);
+    // рамка с переливом: светлая сверху и растворяется книзу, от этого край выглядит стеклянным
+    void roundBorderGradient(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to,
+                             float width = 1.0f, Grad dir = Grad::Vertical);
+    // Мягкая тень под фигурой. Настоящего размытия у ID2D1HwndRenderTarget нет, поэтому
+    // складываем несколько скругленных прямоугольников с убывающей прозрачностью.
+    void shadow(D2D1_RECT_F r, float radius, float spread, float opacity, float dy = 0.f);
     void circle(D2D1_POINT_2F center, float radius, const D2D1_COLOR_F& color);
     void circleGradient(D2D1_POINT_2F center, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to);
     void ring(D2D1_POINT_2F center, float radius, const D2D1_COLOR_F& color, float width = 1.0f);
@@ -115,8 +124,7 @@ private:
         ComPtr<ID2D1RadialGradientBrush> brush;
     };
     struct Arc {
-        float radius;
-        float sweep;
+        float sweep;   // радиус в ключ не входит: путь единичный, размер задает матрица
         ComPtr<ID2D1PathGeometry> path;
     };
 

@@ -216,7 +216,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         ScreenToClient(hwnd_, &cp);
         if (cp.y < (int)titleBarH()) {
             int id = ui_.hitTest((float)cp.x, (float)cp.y);
-            if (id == ActMinimize || id == ActCloseWindow) return HTCLIENT;
+            if (id == ActMinimize || id == ActMaximize || id == ActCloseWindow) return HTCLIENT;
             return HTCAPTION;
         }
         return HTCLIENT;
@@ -404,6 +404,14 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
+
+    case WM_NCLBUTTONDBLCLK:
+        // по полосе заголовка привычно разворачивать окно двойным щелчком
+        if (w == HTCAPTION) {
+            ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        }
+        break;
 
     case WM_LBUTTONDOWN: {
         int id = ui_.hitTest((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l));
@@ -604,6 +612,7 @@ void MainWindow::render() {
     if (!painter_.ready() && !painter_.create(hwnd_, dpi_)) return;
 
 
+
     const bool moving = animate();
 
     ui_.reset();
@@ -611,9 +620,14 @@ void MainWindow::render() {
     painter_.begin(theme::background);
     D2D1_SIZE_F size = painter_.size();
 
-    // мягкое свечение по углам, как на телефоне
-    painter_.glow(D2D1::Point2F(size.width * 0.45f, 0), size.width * 0.55f, theme::accentDeep, 0.13f);
-    painter_.glow(D2D1::Point2F(size.width, size.height), size.width * 0.5f, theme::accent, 0.07f);
+    // Фон не заливка одним цветом: к низу он чуть светлее, а по углам разлито свечение.
+    // Из-за этого окно выглядит объемным, а не листом бумаги.
+    painter_.roundGradient(D2D1::RectF(0, 0, size.width, size.height), 0.f,
+                           theme::background, D2D1::ColorF(0x0D0B18), Grad::Vertical);
+    painter_.glow(D2D1::Point2F(size.width * 0.42f, -size.height * 0.12f), size.width * 0.62f,
+                  theme::accentCool, 0.16f);
+    painter_.glow(D2D1::Point2F(size.width * 1.02f, size.height * 1.05f), size.width * 0.55f,
+                  theme::accentWarm, 0.11f);
 
     drawSidebar(size);
 
@@ -689,97 +703,156 @@ void MainWindow::render() {
 }
 
 void MainWindow::drawChrome(D2D1_SIZE_F size) {
-    float bar = titleBarH();
-    float w = painter_.dp(46.f);
+    Painter& p = painter_;
+    const float bar = titleBarH();
+    const float w = p.dp(46.f);
+    const bool zoomed = IsZoomed(hwnd_) != FALSE;
 
-    for (int i = 0; i < 2; i++) {
-        bool isClose = (i == 0);
-        float right = size.width - (isClose ? 0.f : w);
+    struct Button { int id; const wchar_t* icon; };
+    const Button items[3] = {
+        { ActCloseWindow, glyph::close },
+        { ActMaximize,    zoomed ? glyph::restore : glyph::maximize },
+        { ActMinimize,    glyph::minimize },
+    };
+
+    for (int i = 0; i < 3; i++) {
+        const float right = size.width - i * w;
         D2D1_RECT_F r = D2D1::RectF(right - w, 0, right, bar);
-        int id = isClose ? ActCloseWindow : ActMinimize;
+        const bool close = items[i].id == ActCloseWindow;
 
-        if (ui_.hot == id) {
-            painter_.rect(r, isClose ? D2D1::ColorF(0xE81123, 0.9f) : theme::hover());
+        if (ui_.hot == items[i].id) {
+            // подсветку держим скругленной и с отступом, квадрат до самого угла окна выглядит грубо
+            D2D1_RECT_F pad = w::inset(r, p.dp(5.f), p.dp(7.f));
+            if (close) {
+                p.roundGradient(pad, p.dp(9.f), D2D1::ColorF(0xFF4A63), D2D1::ColorF(0xD31432), Grad::Vertical);
+            } else {
+                p.round(pad, p.dp(9.f), theme::strokeStrong());
+            }
         }
-        painter_.text(isClose ? glyph::close : glyph::minimize, Font::Icon, r,
-                      theme::text, Align::Center, VAlign::Middle);
-        ui_.zone(r, id);
+        p.text(items[i].icon, Font::Icon, r,
+               ui_.hot == items[i].id ? D2D1::ColorF(0xFFFFFF) : theme::textSecond,
+               Align::Center, VAlign::Middle);
+        ui_.zone(r, items[i].id);
     }
 }
 
 void MainWindow::drawSidebar(D2D1_SIZE_F size) {
-    float width = sidebarW();
-    painter_.rect(D2D1::RectF(0, 0, width, size.height), D2D1::ColorF(0x0B0A11));
-    painter_.line(D2D1::Point2F(width, 0), D2D1::Point2F(width, size.height), theme::stroke());
+    const float width = sidebarW();
+    Painter& p = painter_;
 
-    // логотип
-    float markSize = painter_.dp(17.f);
-    D2D1_POINT_2F mark = D2D1::Point2F(painter_.dp(28.f), painter_.dp(24.f));
-    painter_.circleGradient(mark, markSize, theme::accentBright, theme::accentDeep);
-    painter_.circle(mark, markSize * 0.28f, D2D1::ColorF(0x0B0A11));
-    painter_.text(L"V I N Y L", Font::TitleMedium,
-                  D2D1::RectF(painter_.dp(54.f), 0, width, painter_.dp(48.f)),
-                  theme::text, Align::Left, VAlign::Middle);
+    // Панель темнее рабочей области и отделена не линией, а мягким переходом.
+    p.rect(D2D1::RectF(0, 0, width, size.height), theme::sidebar);
+    p.glow(D2D1::Point2F(width * 0.4f, p.dp(30.f)), width * 1.5f, theme::accent, 0.10f);
+    p.rect(D2D1::RectF(width - 1.f, 0, width, size.height), theme::stroke());
+
+    // логотип: пластинка с дыркой и подпись вразрядку
+    const float markSize = p.dp(15.f);
+    const D2D1_POINT_2F mark = D2D1::Point2F(p.dp(32.f), titleBarH() / 2.f);
+    p.glow(mark, markSize * 3.2f, theme::accent, 0.35f);
+    p.circleGradient(mark, markSize, theme::accentWarm, theme::accentDeep);
+    p.ring(mark, markSize - 0.5f, w::alpha(D2D1::ColorF(0xFFFFFF), 0.30f));
+    p.circle(mark, markSize * 0.26f, theme::sidebar);
+    p.text(L"VINYL", Font::TitleLarge,
+           D2D1::RectF(p.dp(56.f), 0, width, titleBarH()),
+           theme::text, Align::Left, VAlign::Middle);
 
     // пункты меню
-    float top = painter_.dp(72.f);
-    D2D1_RECT_F selection = D2D1::RectF(painter_.dp(12.f), top + navPosition_ * painter_.dp(48.f),
-        width - painter_.dp(12.f), top + navPosition_ * painter_.dp(48.f) + painter_.dp(42.f));
-    painter_.round(selection, painter_.dp(13.f), theme::accentSoft());
-    painter_.roundBorder(selection, painter_.dp(13.f), w::alpha(theme::accent, 0.23f));
+    const float top = titleBarH() + p.dp(26.f);
+    const float step = p.dp(50.f);
+    const float rowH = p.dp(44.f);
+    const float left = p.dp(12.f);
+    const float right = width - p.dp(14.f);
+
+    D2D1_RECT_F selection = D2D1::RectF(left, top + navPosition_ * step, right,
+                                        top + navPosition_ * step + rowH);
+    const float selRadius = p.dp(14.f);
+    p.glow(D2D1::Point2F((selection.left + selection.right) / 2.f, (selection.top + selection.bottom) / 2.f),
+           (selection.right - selection.left) * 0.75f, theme::accent, 0.18f);
+    p.roundGradient(selection, selRadius, w::alpha(theme::accent, 0.30f),
+                    w::alpha(theme::accentDeep, 0.10f), Grad::Horizontal);
+    p.roundBorderGradient(selection, selRadius, w::alpha(theme::accentBright, 0.45f),
+                          w::alpha(theme::accent, 0.10f), 1.f, Grad::Vertical);
+    // язычок у самого края панели ездит вместе с выделением
+    p.roundGradient(D2D1::RectF(0.f, selection.top + p.dp(11.f), p.dp(3.f), selection.bottom - p.dp(11.f)),
+                    p.dp(1.5f), theme::accentBright, theme::accent, Grad::Vertical);
+
     for (int i = 0; i < 4; i++) {
-        D2D1_RECT_F r = D2D1::RectF(painter_.dp(12.f), top + i * painter_.dp(48.f),
-                                    width - painter_.dp(12.f), top + i * painter_.dp(48.f) + painter_.dp(42.f));
-        int id = ActNavBase + i;
-        bool selected = (int)tab_ == i;
+        D2D1_RECT_F r = D2D1::RectF(left, top + i * step, right, top + i * step + rowH);
+        const int id = ActNavBase + i;
+        const bool selected = (int)tab_ == i;
 
         if (!selected && ui_.hot == id) {
-            painter_.round(r, painter_.dp(14.f), theme::hover());
+            p.round(r, selRadius, theme::hover());
         }
-        painter_.text(kNav[i].icon, Font::Icon,
-                      D2D1::RectF(r.left + painter_.dp(14.f), r.top, r.left + painter_.dp(42.f), r.bottom),
-                      selected ? theme::accentBright : theme::textMuted, Align::Left, VAlign::Middle);
-        painter_.text(kNav[i].title, Font::TitleMedium,
-                      D2D1::RectF(r.left + painter_.dp(46.f), r.top, r.right, r.bottom),
-                      selected ? theme::text : theme::textSecond, Align::Left, VAlign::Middle);
+        p.text(kNav[i].icon, Font::Icon,
+               D2D1::RectF(r.left + p.dp(14.f), r.top, r.left + p.dp(44.f), r.bottom),
+               selected ? theme::accentBright : theme::textMuted, Align::Center, VAlign::Middle);
+        p.text(kNav[i].title, Font::TitleMedium,
+               D2D1::RectF(r.left + p.dp(50.f), r.top, r.right, r.bottom),
+               selected ? theme::text : theme::textSecond, Align::Left, VAlign::Middle);
         ui_.zone(r, id);
     }
 
-    // состояние внизу
+    // Карточка состояния внизу вместо двух строчек текста: точка, надпись и автор.
     D2D1_COLOR_F dot = theme::textMuted;
-    if (vpn_ == VpnState::Running) dot = theme::success;
-    else if (vpn_ == VpnState::Starting) dot = theme::warning;
-    else if (vpn_ == VpnState::Error) dot = theme::danger;
+    std::wstring hint = L"нажмите, чтобы включить";
+    if (vpn_ == VpnState::Running)      { dot = theme::success;  hint = L"трафик идет через VPN"; }
+    else if (vpn_ == VpnState::Starting) { dot = theme::warning; hint = L"поднимаем туннель"; }
+    else if (vpn_ == VpnState::Stopping) { dot = theme::warning; hint = L"закрываем туннель"; }
+    else if (vpn_ == VpnState::Error)    { dot = theme::danger;  hint = L"смотрите журнал ядра"; }
 
-    float bottom = size.height - painter_.dp(58.f);
-    painter_.circle(D2D1::Point2F(painter_.dp(26.f), bottom + painter_.dp(9.f)), painter_.dp(4.f), dot);
-    painter_.text(statusText(vpn_), Font::LabelMedium,
-                  D2D1::RectF(painter_.dp(38.f), bottom, width, bottom + painter_.dp(18.f)),
-                  dot, Align::Left, VAlign::Middle);
-    painter_.text(L"claustrophobDev", Font::LabelMedium,
-                  D2D1::RectF(painter_.dp(26.f), size.height - painter_.dp(32.f), width, size.height - painter_.dp(12.f)),
-                  theme::textMuted, Align::Left, VAlign::Middle);
+    D2D1_RECT_F status = D2D1::RectF(left, size.height - p.dp(96.f), right, size.height - p.dp(38.f));
+    w::surface(p, status, p.dp(15.f), theme::surfaceTop, theme::surface, theme::sheen(), p.dp(12.f), 0.35f);
+    const D2D1_POINT_2F at = D2D1::Point2F(status.left + p.dp(17.f), status.top + p.dp(19.f));
+    p.glow(at, p.dp(11.f), dot, 0.75f);
+    p.circle(at, p.dp(4.f), dot);
+    p.text(statusText(vpn_), Font::LabelLarge,
+           D2D1::RectF(status.left + p.dp(29.f), status.top + p.dp(9.f), status.right - p.dp(8.f),
+                       status.top + p.dp(29.f)),
+           theme::text, Align::Left, VAlign::Middle);
+    p.text(hint, Font::BodyMedium,
+           D2D1::RectF(status.left + p.dp(17.f), status.top + p.dp(29.f), status.right - p.dp(8.f),
+                       status.bottom - p.dp(6.f)),
+           theme::textMuted, Align::Left, VAlign::Middle);
+
+    p.text(L"claustrophobDev", Font::LabelMedium,
+           D2D1::RectF(left + p.dp(5.f), size.height - p.dp(30.f), right, size.height - p.dp(12.f)),
+           w::alpha(theme::textMuted, 0.65f), Align::Left, VAlign::Middle);
 }
 
 void MainWindow::drawToast(D2D1_SIZE_F size) {
     if (toastFade_ <= 0.004f || toastShown_.empty()) return;
+    Painter& p = painter_;
     const float fade = std::clamp(toastFade_, 0.f, 1.f);
 
-    float width = std::min(painter_.measure(toastShown_, Font::BodyLarge, size.width).width + painter_.dp(40.f),
-                           size.width - sidebarW() - painter_.dp(32.f));
-    float height = painter_.dp(44.f);
+    const float iconRoom = p.dp(34.f);
+    float width = std::min(p.measure(toastShown_, Font::BodyLarge, size.width).width + iconRoom + p.dp(38.f),
+                           size.width - sidebarW() - p.dp(48.f));
+    const float height = p.dp(48.f);
     // держим сообщение сверху по центру: внизу на главной лежит карточка сервера и они налезают
-    float cx = sidebarW() + (size.width - sidebarW()) / 2.f;
+    const float cx = sidebarW() + (size.width - sidebarW()) / 2.f;
     // пока проявляется, сообщение съезжает сверху
-    float top = titleBarH() + painter_.dp(12.f) - (1.f - fade) * painter_.dp(14.f);
+    const float top = titleBarH() + p.dp(14.f) - (1.f - fade) * p.dp(16.f);
     D2D1_RECT_F r = D2D1::RectF(cx - width / 2, top, cx + width / 2, top + height);
 
     auto faded = [fade](D2D1_COLOR_F color) {
         return D2D1::ColorF(color.r, color.g, color.b, color.a * fade);
     };
-    painter_.round(r, height / 2, faded(theme::surfaceHigh));
-    painter_.roundBorder(r, height / 2, faded(theme::strokeStrong()));
-    painter_.text(toastShown_, Font::BodyLarge, r, faded(theme::text), Align::Center, VAlign::Middle);
+
+    p.shadow(r, height / 2, p.dp(20.f), 0.55f * fade, p.dp(6.f));
+    p.roundGradient(r, height / 2, faded(theme::surfaceHover), faded(theme::surfaceHigh), Grad::Vertical);
+    p.roundBorderGradient(r, height / 2, faded(theme::sheen()), faded(w::alpha(theme::sheen(), 0.02f)),
+                          1.f, Grad::Vertical);
+
+    // кружок с галочкой слева, чтобы сообщение читалось как ответ на действие
+    D2D1_POINT_2F mark = D2D1::Point2F(r.left + p.dp(25.f), (r.top + r.bottom) / 2.f);
+    p.circle(mark, p.dp(11.f), faded(w::alpha(theme::accent, 0.22f)));
+    p.text(glyph::check, Font::Icon,
+           D2D1::RectF(mark.x - p.dp(11.f), mark.y - p.dp(11.f), mark.x + p.dp(11.f), mark.y + p.dp(11.f)),
+           faded(theme::accentBright), Align::Center, VAlign::Middle);
+    p.text(toastShown_, Font::BodyLarge,
+           D2D1::RectF(r.left + iconRoom + p.dp(10.f), r.top, r.right - p.dp(18.f), r.bottom),
+           faded(theme::text), Align::Left, VAlign::Middle);
 }
 
 // --- впн ---
@@ -921,6 +994,7 @@ void MainWindow::onClick(int id) {
 
     switch (id) {
     case ActMinimize: ShowWindow(hwnd_, SW_MINIMIZE); break;
+    case ActMaximize: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); break;
     case ActCloseWindow: ShowWindow(hwnd_, SW_HIDE); break;
     case ActConnect: toggleVpn(); break;
     case ActReconnect: runVpn(true); break;

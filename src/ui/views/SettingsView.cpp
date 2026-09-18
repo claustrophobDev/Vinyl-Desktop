@@ -58,21 +58,25 @@ float SettingsView::drawConnection(ViewContext& c, D2D1_RECT_F list, float y, fl
     for (int i = 0; i < 3; i++) {
         float rowTop = card.top + p.dp(8.f) + i * p.dp(66.f);
         D2D1_RECT_F row = D2D1::RectF(card.left, rowTop, card.right, rowTop + p.dp(66.f));
-        if (c.ui.isHot(items[i].id)) p.round(w::inset(row, p.dp(6.f), p.dp(3.f)), p.dp(14.f), theme::hover());
+        if (c.ui.isHot(items[i].id)) {
+            p.roundGradient(w::inset(row, p.dp(8.f), p.dp(3.f)), p.dp(14.f),
+                            w::alpha(D2D1::ColorF(0xFFFFFF), 0.07f),
+                            w::alpha(D2D1::ColorF(0xFFFFFF), 0.015f), Grad::Horizontal);
+        }
 
-        float cy = (row.top + row.bottom) / 2.f;
-        w::iconTile(c.ui, D2D1::RectF(row.left + p.dp(16.f), cy - p.dp(20.f), row.left + p.dp(56.f), cy + p.dp(20.f)),
-                    items[i].icon, theme::accentBright);
+        const float cy = (row.top + row.bottom) / 2.f;
+        w::iconTile(c.ui, D2D1::RectF(row.left + p.dp(18.f), cy - p.dp(20.f), row.left + p.dp(58.f), cy + p.dp(20.f)),
+                    items[i].icon, items[i].on ? theme::accentBright : theme::textMuted);
         p.text(items[i].title, Font::TitleMedium,
-               D2D1::RectF(row.left + p.dp(70.f), row.top + p.dp(12.f), row.right - p.dp(80.f), cy + p.dp(1.f)),
+               D2D1::RectF(row.left + p.dp(72.f), row.top + p.dp(12.f), row.right - p.dp(84.f), cy + p.dp(1.f)),
                theme::text, Align::Left, VAlign::Bottom);
         p.text(items[i].subtitle, Font::BodyMedium,
-               D2D1::RectF(row.left + p.dp(70.f), cy + p.dp(2.f), row.right - p.dp(80.f), row.bottom - p.dp(10.f)),
+               D2D1::RectF(row.left + p.dp(72.f), cy + p.dp(2.f), row.right - p.dp(84.f), row.bottom - p.dp(10.f)),
                theme::textMuted, Align::Left, VAlign::Top);
-        w::toggle(c.ui, D2D1::Point2F(row.right - p.dp(16.f), cy), items[i].on, items[i].id);
+        w::toggle(c.ui, D2D1::Point2F(row.right - p.dp(18.f), cy), items[i].on, items[i].id);
         c.ui.zone(row, items[i].id);
         if (i < 2) {
-            w::divider(c.ui, D2D1::RectF(row.left + p.dp(70.f), row.bottom, row.right - p.dp(16.f), row.bottom));
+            w::divider(c.ui, D2D1::RectF(row.left + p.dp(72.f), row.bottom, row.right - p.dp(18.f), row.bottom));
         }
     }
     return card.bottom + p.dp(18.f);
@@ -126,7 +130,7 @@ float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float wid
 
     D2D1_RECT_F box = D2D1::RectF(card.left + p.dp(16.f), card.top + p.dp(76.f),
                                   card.right - p.dp(16.f), card.bottom - p.dp(16.f));
-    p.round(box, p.dp(14.f), theme::background);
+    p.roundGradient(box, p.dp(14.f), theme::backgroundDeep, D2D1::ColorF(0x0F0D1A), Grad::Vertical);
     p.roundBorder(box, p.dp(14.f), theme::stroke());
     p.pushClip(box);
     if (c.logLines.empty()) {
@@ -155,23 +159,37 @@ float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float wid
 
 float SettingsView::drawFooter(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
-    float cx = list.left + width / 2.f;
+    const float cx = list.left + width / 2.f;
+    const D2D1_POINT_2F disc = D2D1::Point2F(cx, y + p.dp(28.f));
+    const float radius = p.dp(28.f);
 
-    p.circleGradient(D2D1::Point2F(cx, y + p.dp(26.f)), p.dp(26.f),
-                     w::alpha(theme::accentBright, 0.5f), w::alpha(theme::accentDeep, 0.35f));
-    p.circle(D2D1::Point2F(cx, y + p.dp(26.f)), p.dp(7.f), theme::background);
-    p.text(L"V I N Y L", Font::TitleMedium,
-           D2D1::RectF(list.left, y + p.dp(60.f), list.left + width, y + p.dp(82.f)),
+    p.glow(disc, radius * 2.4f, theme::accent, 0.22f);
+    p.circleGradient(disc, radius, D2D1::ColorF(0x241F36), D2D1::ColorF(0x07060C));
+    for (int i = 0; i < 4; i++) {
+        p.ring(disc, radius * (0.56f + i * 0.10f), D2D1::ColorF(0xFFFFFF, i % 2 ? 0.05f : 0.08f), 0.8f);
+    }
+    p.ring(disc, radius - 0.75f, D2D1::ColorF(0xFFFFFF, 0.12f), 1.f);
+    p.circleGradient(disc, radius * 0.40f, theme::accentWarm, theme::accentDeep);
+    p.circle(disc, radius * 0.09f, theme::background);
+
+    p.text(L"VINYL", Font::TitleLarge,
+           D2D1::RectF(list.left, y + p.dp(66.f), list.left + width, y + p.dp(90.f)),
            theme::textSecond, Align::Center, VAlign::Middle);
     p.text(text::wide(std::string("версия ") + install::kVersion), Font::BodyMedium,
-           D2D1::RectF(list.left, y + p.dp(82.f), list.left + width, y + p.dp(102.f)),
+           D2D1::RectF(list.left, y + p.dp(90.f), list.left + width, y + p.dp(110.f)),
            theme::textMuted, Align::Center, VAlign::Middle);
 
-    std::wstring dev = L"Developer  claustrophobDev";
-    float devWidth = p.measure(dev, Font::LabelMedium, width).width + p.dp(36.f);
-    D2D1_RECT_F devRect = D2D1::RectF(cx - devWidth / 2, y + p.dp(114.f), cx + devWidth / 2, y + p.dp(150.f));
-    p.round(devRect, p.dp(18.f), c.ui.isHot(ActGithub) ? theme::surfaceHigh : theme::surface);
-    p.roundBorder(devRect, p.dp(18.f), theme::stroke());
+    const std::wstring dev = L"Developer  claustrophobDev";
+    const float devWidth = p.measure(dev, Font::LabelMedium, width).width + p.dp(40.f);
+    D2D1_RECT_F devRect = D2D1::RectF(cx - devWidth / 2, y + p.dp(122.f), cx + devWidth / 2, y + p.dp(160.f));
+    const bool hot = c.ui.isHot(ActGithub);
+    if (hot) p.shadow(devRect, p.dp(19.f), p.dp(12.f), 0.35f, p.dp(3.f));
+    p.roundGradient(devRect, p.dp(19.f),
+                    hot ? w::alpha(theme::accent, 0.22f) : theme::surfaceHigh,
+                    hot ? w::alpha(theme::accentDeep, 0.08f) : theme::surface, Grad::Vertical);
+    p.roundBorderGradient(devRect, p.dp(19.f),
+                          hot ? w::alpha(theme::accentBright, 0.5f) : theme::sheen(),
+                          w::alpha(theme::sheen(), 0.02f), 1.f, Grad::Vertical);
     p.text(dev, Font::LabelMedium, devRect, theme::accentBright, Align::Center, VAlign::Middle);
     c.ui.zone(devRect, ActGithub);
 

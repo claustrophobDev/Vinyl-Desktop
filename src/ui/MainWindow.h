@@ -81,8 +81,8 @@ private:
 
     void updateDpi();
     D2D1_RECT_F contentArea(D2D1_SIZE_F size) const;
-    float titleBarH() const { return painter_.dp(46.f); }
-    float sidebarW() const { return painter_.dp(212.f); }
+    float titleBarH() const { return painter_.dp(48.f); }
+    float sidebarW() const { return painter_.dp(226.f); }
     float scroll() const { return scroll_[(int)tab_]; }
     void setScroll(float value);
 

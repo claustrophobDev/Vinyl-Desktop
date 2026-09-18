@@ -20,19 +20,25 @@ struct SwitchItem {
 // одинаковая строка "иконка, заголовок, подпись, переключатель"
 void switchRow(ViewContext& c, D2D1_RECT_F row, const SwitchItem& item) {
     Painter& p = c.p;
-    if (c.ui.isHot(item.id)) {
-        p.round(w::inset(row, p.dp(6.f), p.dp(3.f)), p.dp(14.f), theme::hover());
+    const bool hot = c.ui.isHot(item.id);
+    if (hot) {
+        // подсветка съезжает к левому краю, так строка выглядит подсвеченной, а не вырезанной
+        p.roundGradient(w::inset(row, p.dp(8.f), p.dp(3.f)), p.dp(14.f),
+                        w::alpha(D2D1::ColorF(0xFFFFFF), 0.07f),
+                        w::alpha(D2D1::ColorF(0xFFFFFF), 0.015f), Grad::Horizontal);
     }
-    float cy = (row.top + row.bottom) / 2.f;
-    w::iconTile(c.ui, D2D1::RectF(row.left + p.dp(16.f), cy - p.dp(20.f), row.left + p.dp(56.f), cy + p.dp(20.f)),
-                item.icon, theme::accentBright);
+    const float cy = (row.top + row.bottom) / 2.f;
+    // цвет иконки берем от состояния: выключенное сразу видно по серому квадрату
+    const D2D1_COLOR_F tint = item.on ? theme::accentBright : theme::textMuted;
+    w::iconTile(c.ui, D2D1::RectF(row.left + p.dp(18.f), cy - p.dp(20.f), row.left + p.dp(58.f), cy + p.dp(20.f)),
+                item.icon, tint);
     p.text(item.title, Font::TitleMedium,
-           D2D1::RectF(row.left + p.dp(70.f), row.top + p.dp(12.f), row.right - p.dp(80.f), cy + p.dp(1.f)),
+           D2D1::RectF(row.left + p.dp(72.f), row.top + p.dp(12.f), row.right - p.dp(84.f), cy + p.dp(1.f)),
            theme::text, Align::Left, VAlign::Bottom);
     p.text(item.subtitle, Font::BodyMedium,
-           D2D1::RectF(row.left + p.dp(70.f), cy + p.dp(2.f), row.right - p.dp(80.f), row.bottom - p.dp(10.f)),
+           D2D1::RectF(row.left + p.dp(72.f), cy + p.dp(2.f), row.right - p.dp(84.f), row.bottom - p.dp(10.f)),
            theme::textMuted, Align::Left, VAlign::Top);
-    w::toggle(c.ui, D2D1::Point2F(row.right - p.dp(16.f), cy), item.on, item.id);
+    w::toggle(c.ui, D2D1::Point2F(row.right - p.dp(18.f), cy), item.on, item.id);
     c.ui.zone(row, item.id);
 }
 
@@ -174,15 +180,21 @@ float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float w
             chipX = box.left + p.dp(16.f);
             chipY += p.dp(36.f);
         }
-        D2D1_RECT_F chip = D2D1::RectF(chipX, chipY - p.dp(14.f), chipX + chipW, chipY + p.dp(14.f));
-        bool hot = c.ui.isHot(ActDomainBase + (int)i);
-        p.round(chip, p.dp(14.f), hot ? alpha(theme::danger, 0.14f) : theme::surfaceHigh);
-        p.roundBorder(chip, p.dp(14.f), hot ? alpha(theme::danger, 0.4f) : theme::stroke());
+        D2D1_RECT_F chip = D2D1::RectF(chipX, chipY - p.dp(15.f), chipX + chipW, chipY + p.dp(15.f));
+        const bool hot = c.ui.isHot(ActDomainBase + (int)i);
+        const float chipR = p.dp(15.f);
+        if (hot) {
+            p.roundGradient(chip, chipR, alpha(theme::danger, 0.22f), alpha(theme::danger, 0.08f), Grad::Vertical);
+            p.roundBorder(chip, chipR, alpha(theme::danger, 0.45f));
+        } else {
+            p.roundGradient(chip, chipR, theme::surfaceHigh, theme::surface, Grad::Vertical);
+            p.roundBorderGradient(chip, chipR, theme::sheen(), alpha(theme::sheen(), 0.02f), 1.f, Grad::Vertical);
+        }
         p.text(name, Font::BodyMedium,
-               D2D1::RectF(chip.left + p.dp(12.f), chip.top, chip.right - p.dp(26.f), chip.bottom),
-               theme::text, Align::Left, VAlign::Middle);
+               D2D1::RectF(chip.left + p.dp(14.f), chip.top, chip.right - p.dp(26.f), chip.bottom),
+               hot ? theme::text : theme::textSecond, Align::Left, VAlign::Middle);
         p.text(glyph::close, Font::Icon,
-               D2D1::RectF(chip.right - p.dp(26.f), chip.top, chip.right - p.dp(6.f), chip.bottom),
+               D2D1::RectF(chip.right - p.dp(26.f), chip.top, chip.right - p.dp(7.f), chip.bottom),
                hot ? theme::danger : theme::textMuted, Align::Center, VAlign::Middle);
         c.ui.zone(chip, ActDomainBase + (int)i);
         chipX += chipW + p.dp(8.f);
@@ -234,15 +246,24 @@ float RoutesView::drawApps(ViewContext& c, D2D1_RECT_F list, float y, float widt
             }
         }
 
-        int id = ActAppBase + (int)i;
-        if (c.ui.isHot(id)) p.round(row, p.dp(14.f), theme::hover());
+        const int id = ActAppBase + (int)i;
+        const bool hot = c.ui.isHot(id);
+        const float rowR = p.dp(14.f);
+        if (checked) {
+            p.roundGradient(row, rowR, alpha(theme::accent, hot ? 0.20f : 0.13f),
+                            alpha(theme::accent, 0.04f), Grad::Horizontal);
+        } else if (hot) {
+            p.roundGradient(row, rowR, alpha(D2D1::ColorF(0xFFFFFF), 0.07f),
+                            alpha(D2D1::ColorF(0xFFFFFF), 0.015f), Grad::Horizontal);
+        }
 
-        float cy = (row.top + row.bottom) / 2.f;
-        p.round(D2D1::RectF(row.left + p.dp(12.f), cy - p.dp(16.f), row.left + p.dp(44.f), cy + p.dp(16.f)),
-                p.dp(9.f), theme::surfaceHigh);
-        p.text(app.title.substr(0, 1), Font::TitleMedium,
-               D2D1::RectF(row.left + p.dp(12.f), cy - p.dp(16.f), row.left + p.dp(44.f), cy + p.dp(16.f)),
-               theme::textSecond, Align::Center, VAlign::Middle);
+        const float cy = (row.top + row.bottom) / 2.f;
+        D2D1_RECT_F badge = D2D1::RectF(row.left + p.dp(12.f), cy - p.dp(16.f),
+                                        row.left + p.dp(44.f), cy + p.dp(16.f));
+        p.roundGradient(badge, p.dp(10.f), theme::surfaceHover, theme::surfaceHigh, Grad::Vertical);
+        p.roundBorder(badge, p.dp(10.f), theme::stroke());
+        p.text(app.title.substr(0, 1), Font::TitleMedium, badge,
+               checked ? theme::accentBright : theme::textSecond, Align::Center, VAlign::Middle);
         p.text(app.title, Font::TitleMedium,
                D2D1::RectF(row.left + p.dp(56.f), row.top, row.right - p.dp(60.f), cy + p.dp(2.f)),
                theme::text, Align::Left, VAlign::Bottom);

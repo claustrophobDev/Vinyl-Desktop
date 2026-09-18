@@ -1,5 +1,7 @@
 #include "ui/Painter.h"
 
+#include <dwrite_1.h>
+
 #include "core/Text.h"
 
 #include <cmath>
@@ -7,27 +9,53 @@
 
 namespace {
 
+// На одиннадцатой винде есть вариативные Segoe и новые иконки, на десятой их нет.
+// Спрашиваем у системы что стоит, и подставляем то что нашлось.
+enum class Family { Display, Text, Icon, Emoji, Mono, Count };
+
 struct FontSpec {
-    const wchar_t* family;
+    Family family;
     float size;
     DWRITE_FONT_WEIGHT weight;
+    float tracking;   // межбуквенный интервал: крупному тексту нужен минус, мелким подписям плюс
 };
 
 // размеры один в один с мобильной типографикой
 const FontSpec kFonts[(int)Font::Count] = {
-    { L"Segoe UI",            44.f, DWRITE_FONT_WEIGHT_LIGHT },        // Display
-    { L"Segoe UI",            28.f, DWRITE_FONT_WEIGHT_SEMI_BOLD },    // Headline
-    { L"Segoe UI",            20.f, DWRITE_FONT_WEIGHT_SEMI_BOLD },    // TitleLarge
-    { L"Segoe UI",            16.f, DWRITE_FONT_WEIGHT_MEDIUM },       // TitleMedium
-    { L"Segoe UI",            15.f, DWRITE_FONT_WEIGHT_NORMAL },       // BodyLarge
-    { L"Segoe UI",            13.f, DWRITE_FONT_WEIGHT_NORMAL },       // BodyMedium
-    { L"Segoe UI",            15.f, DWRITE_FONT_WEIGHT_SEMI_BOLD },    // LabelLarge
-    { L"Segoe UI",            12.f, DWRITE_FONT_WEIGHT_MEDIUM },       // LabelMedium
-    { L"Segoe UI",            11.f, DWRITE_FONT_WEIGHT_SEMI_BOLD },    // LabelSmall
-    { L"Segoe MDL2 Assets",   16.f, DWRITE_FONT_WEIGHT_NORMAL },       // Icon
-    { L"Segoe UI Emoji",      20.f, DWRITE_FONT_WEIGHT_NORMAL },       // Emoji
-    { L"Consolas",            11.f, DWRITE_FONT_WEIGHT_NORMAL },       // Mono
+    { Family::Display, 46.f, DWRITE_FONT_WEIGHT_LIGHT,      -1.6f },   // Display
+    { Family::Display, 29.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.7f },   // Headline
+    { Family::Display, 20.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.3f },   // TitleLarge
+    { Family::Text,    16.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.1f },   // TitleMedium
+    { Family::Text,    15.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // BodyLarge
+    { Family::Text,    13.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // BodyMedium
+    { Family::Text,    15.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,   0.1f },   // LabelLarge
+    { Family::Text,    12.f, DWRITE_FONT_WEIGHT_MEDIUM,      0.2f },   // LabelMedium
+    { Family::Text,    11.f, DWRITE_FONT_WEIGHT_BOLD,        1.5f },   // LabelSmall
+    { Family::Icon,    16.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // Icon
+    { Family::Emoji,   20.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // Emoji
+    { Family::Mono,    11.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // Mono
 };
+
+struct FamilyChoice {
+    const wchar_t* wanted;
+    const wchar_t* fallback;
+};
+
+const FamilyChoice kFamilies[(int)Family::Count] = {
+    { L"Segoe UI Variable Display", L"Segoe UI" },
+    { L"Segoe UI Variable Text",    L"Segoe UI" },
+    { L"Segoe Fluent Icons",        L"Segoe MDL2 Assets" },
+    { L"Segoe UI Emoji",            L"Segoe UI Symbol" },
+    { L"Cascadia Mono",             L"Consolas" },
+};
+
+bool hasFamily(IDWriteFactory* dwrite, const wchar_t* name) {
+    ComPtr<IDWriteFontCollection> collection;
+    if (!dwrite || FAILED(dwrite->GetSystemFontCollection(collection.GetAddressOf(), FALSE))) return false;
+    UINT32 index = 0;
+    BOOL exists = FALSE;
+    return SUCCEEDED(collection->FindFamilyName(name, &index, &exists)) && exists;
+}
 
 bool sameColor(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
@@ -81,11 +109,17 @@ bool Painter::makeFonts() {
     fontsReady_ = false;
     layouts_.clear();
     recentLayouts_.clear();
+
+    const wchar_t* chosen[(int)Family::Count];
+    for (int i = 0; i < (int)Family::Count; i++) {
+        chosen[i] = hasFamily(dwrite_.Get(), kFamilies[i].wanted) ? kFamilies[i].wanted : kFamilies[i].fallback;
+    }
+
     for (int i = 0; i < (int)Font::Count; i++) {
         const FontSpec& spec = kFonts[i];
-        if (FAILED(dwrite_->CreateTextFormat(spec.family, nullptr, spec.weight, DWRITE_FONT_STYLE_NORMAL,
-                                  DWRITE_FONT_STRETCH_NORMAL, dp(spec.size), L"ru-ru",
-                                  fonts_[i].ReleaseAndGetAddressOf()))) return false;
+        if (FAILED(dwrite_->CreateTextFormat(chosen[(int)spec.family], nullptr, spec.weight,
+                                  DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                  dp(spec.size), L"ru-ru", fonts_[i].ReleaseAndGetAddressOf()))) return false;
         fonts_[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (FAILED(dwrite_->CreateEllipsisTrimmingSign(fonts_[i].Get(),
                          ellipsis_[i].ReleaseAndGetAddressOf()))) return false;
@@ -187,6 +221,16 @@ Painter::LayoutEntry* Painter::layout(const std::wstring& s, Font font, float wi
                                  : valign == VAlign::Middle ? DWRITE_PARAGRAPH_ALIGNMENT_CENTER
                                  : DWRITE_PARAGRAPH_ALIGNMENT_FAR);
     if (fontSize > 0.f) result->SetFontSize(fontSize, DWRITE_TEXT_RANGE{ 0, (UINT32)s.size() });
+
+    // Разрядка подписей раньше делалась вставкой пробелов между буквами, от этого
+    // ломался поиск и переносы. Теперь просим у dwrite настоящий интервал.
+    const float tracking = kFonts[(int)font].tracking;
+    if (tracking != 0.f) {
+        ComPtr<IDWriteTextLayout1> spaced;
+        if (SUCCEEDED(result.As(&spaced))) {
+            spaced->SetCharacterSpacing(0.f, dp(tracking), 0.f, DWRITE_TEXT_RANGE{ 0, (UINT32)s.size() });
+        }
+    }
     if (trim) {
         DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
         result->SetTrimming(&trimming, ellipsis_[(int)font].Get());
@@ -242,13 +286,66 @@ void Painter::roundBorder(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& color
     rt_->DrawRoundedRectangle(D2D1::RoundedRect(inner, radius, radius), brush_.Get(), width);
 }
 
-void Painter::roundGradient(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to) {
+namespace {
+
+void aimGradient(ID2D1LinearGradientBrush* brush, D2D1_RECT_F r, Grad dir) {
+    switch (dir) {
+    case Grad::Vertical:
+        brush->SetStartPoint(D2D1::Point2F(r.left, r.top));
+        brush->SetEndPoint(D2D1::Point2F(r.left, r.bottom));
+        break;
+    case Grad::Diagonal:
+        brush->SetStartPoint(D2D1::Point2F(r.left, r.top));
+        brush->SetEndPoint(D2D1::Point2F(r.right, r.bottom));
+        break;
+    default:
+        brush->SetStartPoint(D2D1::Point2F(r.left, r.top));
+        brush->SetEndPoint(D2D1::Point2F(r.right, r.top));
+        break;
+    }
+}
+
+} // namespace
+
+void Painter::roundGradient(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to,
+                            Grad dir) {
     if (!rt_ || !visible(r)) return;
     ID2D1LinearGradientBrush* brush = gradient(from, to);
     if (!brush) return;
-    brush->SetStartPoint(D2D1::Point2F(r.left, r.top));
-    brush->SetEndPoint(D2D1::Point2F(r.right, r.top));
+    aimGradient(brush, r, dir);
     rt_->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush);
+}
+
+void Painter::roundBorderGradient(D2D1_RECT_F r, float radius, const D2D1_COLOR_F& from, const D2D1_COLOR_F& to,
+                                  float width, Grad dir) {
+    if (!rt_ || !visible(r)) return;
+    ID2D1LinearGradientBrush* brush = gradient(from, to);
+    if (!brush) return;
+    D2D1_RECT_F inner = D2D1::RectF(r.left + width / 2, r.top + width / 2,
+                                    r.right - width / 2, r.bottom - width / 2);
+    if (inner.right <= inner.left || inner.bottom <= inner.top) return;
+    aimGradient(brush, inner, dir);
+    rt_->DrawRoundedRectangle(D2D1::RoundedRect(inner, radius, radius), brush, width);
+}
+
+void Painter::shadow(D2D1_RECT_F r, float radius, float spread, float opacity, float dy) {
+    if (!rt_ || spread <= 0.f || opacity <= 0.004f) return;
+    D2D1_RECT_F base = D2D1::RectF(r.left, r.top + dy, r.right, r.bottom + dy);
+    if (!visible(D2D1::RectF(base.left - spread, base.top - spread,
+                             base.right + spread, base.bottom + spread))) return;
+
+    // у мелких теней три слоя уже не отличить от пяти, а списку из сотни строк это заметно
+    const int steps = spread > dp(14.f) ? 5 : 3;
+    // идем от самого широкого и бледного слоя к узкому: так край получается плавным
+    for (int i = steps; i >= 1; i--) {
+        const float t = (float)i / (float)steps;
+        const float grow = spread * t;
+        const float a = opacity * (1.f - t) * (1.f - t) * 0.55f + opacity * 0.05f;
+        brush_->SetColor(D2D1::ColorF(0.f, 0.f, 0.f, a));
+        D2D1_RECT_F layer = D2D1::RectF(base.left - grow, base.top - grow,
+                                        base.right + grow, base.bottom + grow);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(layer, radius + grow, radius + grow), brush_.Get());
+    }
 }
 
 void Painter::circle(D2D1_POINT_2F center, float radius, const D2D1_COLOR_F& color) {
@@ -282,22 +379,25 @@ void Painter::arc(D2D1_POINT_2F center, float radius, float startDegrees, float 
         return;
     }
 
+    // Путь строим единичного радиуса и растягиваем матрицей. Раньше радиус входил в ключ
+    // кеша, и при наведении на пластинку он менялся каждый кадр: геометрия собиралась
+    // заново по десятку раз за кадр и вымывала весь кеш.
     ID2D1PathGeometry* path = nullptr;
     for (const auto& item : arcs_) {
-        if (item.radius == radius && item.sweep == sweepDegrees) {
+        if (item.sweep == sweepDegrees) {
             path = item.path.Get();
             break;
         }
     }
     if (!path) {
-        Arc item{ radius, sweepDegrees, {} };
+        Arc item{ sweepDegrees, {} };
         if (FAILED(d2d_->CreatePathGeometry(item.path.GetAddressOf()))) return;
         ComPtr<ID2D1GeometrySink> sink;
         if (FAILED(item.path->Open(sink.GetAddressOf()))) return;
-        float angle = sweepDegrees * 3.14159265f / 180.f;
-        sink->BeginFigure(D2D1::Point2F(radius, 0.f), D2D1_FIGURE_BEGIN_HOLLOW);
+        const float angle = sweepDegrees * 3.14159265f / 180.f;
+        sink->BeginFigure(D2D1::Point2F(1.f, 0.f), D2D1_FIGURE_BEGIN_HOLLOW);
         sink->AddArc(D2D1::ArcSegment(
-            D2D1::Point2F(cosf(angle) * radius, sinf(angle) * radius), D2D1::SizeF(radius, radius), 0.f,
+            D2D1::Point2F(cosf(angle), sinf(angle)), D2D1::SizeF(1.f, 1.f), 0.f,
             sweepDegrees > 0.f ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
             fabsf(sweepDegrees) > 180.f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
@@ -314,10 +414,12 @@ void Painter::arc(D2D1_POINT_2F center, float radius, float startDegrees, float 
 
     D2D1_MATRIX_3X2_F transform;
     rt_->GetTransform(&transform);
-    rt_->SetTransform(D2D1::Matrix3x2F::Rotation(startDegrees) *
+    rt_->SetTransform(D2D1::Matrix3x2F::Scale(radius, radius) *
+                      D2D1::Matrix3x2F::Rotation(startDegrees) *
                       D2D1::Matrix3x2F::Translation(center.x, center.y) * transform);
     brush_->SetColor(color);
-    rt_->DrawGeometry(path, brush_.Get(), width, roundStroke_.Get());
+    // толщину делим на масштаб, иначе матрица растянет и линию
+    rt_->DrawGeometry(path, brush_.Get(), width / radius, roundStroke_.Get());
     rt_->SetTransform(transform);
 }
 
