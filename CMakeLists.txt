@@ -113,3 +113,16 @@ add_test(NAME logic COMMAND vinyl_tests)
 # само по ctrl+break, а не через TerminateProcess. без ядра рядом тест пропускается
 add_test(NAME core_stop COMMAND vinyl_check --stoptest)
 set_tests_properties(core_stop PROPERTIES SKIP_RETURN_CODE 2)
+
+add_executable(vinyl_runtime_tests tests/RuntimeTests.cpp)
+target_link_libraries(vinyl_runtime_tests PRIVATE vinyl_core)
+# Тест модели пишет свое состояние рядом с exe, отдельно от настроек приложения.
+set_target_properties(vinyl_runtime_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/runtime")
+add_test(NAME runtime COMMAND vinyl_runtime_tests)
+set_tests_properties(runtime PROPERTIES TIMEOUT 20)
+
+add_executable(vinyl_render_tests tests/RenderTests.cpp src/ui/Painter.cpp src/ui/Widgets.cpp
+    src/ui/FlagPainter.cpp src/ui/views/ServersView.cpp)
+target_link_libraries(vinyl_render_tests PRIVATE vinyl_core d2d1 dwrite user32 gdi32)
+add_test(NAME render COMMAND vinyl_render_tests)
+set_tests_properties(render PROPERTIES TIMEOUT 20)

@@ -6,6 +6,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "app/AppModel.h"
@@ -23,13 +24,13 @@
 enum class Tab { Home = 0, Servers = 1, Routes = 2, Settings = 3 };
 
 // куда сейчас печатает пользователь
-enum class EditTarget { None, Add, Domain, AppSearch };
+enum class EditTarget { None, Add, Domain, AppSearch, ServerSearch };
 
 // Окно: рамка, боковое меню, трей, поле ввода и разбор кликов.
 // Сами экраны рисуются отдельными классами из ui/views.
 class MainWindow {
 public:
-    bool create(HINSTANCE inst);
+    bool create(HINSTANCE inst, bool autoConnect = true);
     void show(int cmdShow);
     HWND hwnd() const { return hwnd_; }
 
@@ -47,14 +48,20 @@ private:
 
     void onClick(int id);
     void toggleVpn();
+    void runVpn(bool connect);
     void applyVpnState();
+    void refreshApps();
+    // продвигает анимации на прошедшее время, true если нужен следующий кадр
+    bool animate();
+    void updateTimer();
+    void updateMotion();
     void pasteFromClipboard();
     void copyLog();
     void reloadLog();
     void setTab(Tab tab);
     void say(const std::string& message);
 
-    void openEditor(EditTarget target, D2D1_RECT_F rect, const wchar_t* text);
+    void openEditor(EditTarget target, int action, const wchar_t* text);
     void closeEditor(bool commit);
     std::wstring editorText() const;
     void layoutEditor();
@@ -101,9 +108,27 @@ private:
 
     Tab tab_ = Tab::Home;
     float scroll_[4] = { 0, 0, 0, 0 };
+    float scrollTarget_[4] = { 0, 0, 0, 0 };
     float contentHeight_ = 0.f;
     float angle_ = 0.f;
     float glow_ = 0.f;
+    float navPosition_ = 0.f;
+    float discHover_ = 0.f;
+    float tabFade_ = 1.f;     // 0 сразу после смены вкладки, разгорается до 1
+    float toastFade_ = 0.f;
+    std::wstring toastShown_; // держим текст пока сообщение уезжает
+    // время кадра берем счетчиком высокого разрешения: у GetTickCount64 шаг 15 мс,
+    // на 165 герцах этого шага хватает только на рывки
+    long long qpcFreq_ = 0;
+    long long lastFrame_ = 0;
+    ULONGLONG lastStatsFrame_ = 0;
+    UINT timerInterval_ = 0;
+    bool animations_ = true;
+    bool destroying_ = false;
+
+    std::thread vpnWorker_;
+    bool vpnBusy_ = false;
+    Server connectedServer_;
 
     VpnState vpn_ = VpnState::Stopped;
     std::wstring vpnError_;
@@ -111,13 +136,20 @@ private:
     EditTarget editTarget_ = EditTarget::None;
     D2D1_RECT_F editRect_ = {};
     std::wstring appSearch_;
+    std::wstring serverSearch_;
+    std::wstring addDraft_;
+    std::wstring domainDraft_;
 
     std::vector<processes::Item> apps_;
+    std::thread appsWorker_;
+    std::mutex appsMutex_;
+    std::vector<processes::Item> loadedApps_;
+    bool appsLoading_ = false;
     std::vector<std::wstring> logLines_;
 
     mutable std::mutex toastMutex_;
     std::wstring toast_;
-    DWORD toastUntil_ = 0;
+    ULONGLONG toastUntil_ = 0;
 
     bool trayAdded_ = false;
     bool tracking_ = false;

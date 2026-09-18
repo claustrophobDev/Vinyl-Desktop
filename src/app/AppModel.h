@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -65,17 +66,19 @@ public:
     void setAutoConnect(bool on);
 
     // после смены маршрутов надо переподключиться чтобы применилось
-    bool needReconnect() const { return needReconnect_; }
+    bool needReconnect() const { return needReconnect_.load(); }
     void setNeedReconnect(bool on);
 
 private:
-    // вся фоновая работа через одну очередь и один поток, его join-им в stop()
-    void post(std::function<void()> job);
-    void worker();
+    // пинг не должен ждать медленную подписку, а запись на диск — ни то ни другое
+    bool post(std::function<void()> job, bool pingJob = false);
+    void worker(bool pingJobs);
+    void saveWorker();
 
     void changed();
     void say(const std::string& message);
     void saveLocked();
+    void pruneServersLocked();
     // добавляет разобранные серверы, возвращает сколько новых
     int mergeServers(const std::vector<Server>& servers, const std::string& subId);
 
@@ -83,15 +86,22 @@ private:
     AppState state_;
     std::map<std::string, int> pings_;
     std::set<std::string> refreshing_;
+    std::map<std::string, uint64_t> refreshVersions_;
+    uint64_t nextRefresh_ = 0;
     bool pinging_ = false;
-    bool needReconnect_ = false;
+    bool savePending_ = false;
+    std::atomic<bool> needReconnect_{ false };
 
     std::function<void()> onChanged_;
     std::function<void(const std::string&)> onMessage_;
 
     std::thread worker_;
+    std::thread pingWorker_;
+    std::thread saveWorker_;
     std::mutex queueMutex_;
     std::condition_variable queueReady_;
+    std::condition_variable saveReady_;
     std::deque<std::function<void()>> queue_;
+    std::deque<std::function<void()>> pingQueue_;
     std::atomic<bool> stopping_{ false };
 };

@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 
 #include <string>
+#include <list>
+#include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -68,26 +70,80 @@ public:
     void emoji(const std::string& utf8, D2D1_POINT_2F center, float size);
     D2D1_SIZE_F measure(const std::wstring& s, Font font, float maxWidth);
 
+    // полупрозрачный слой: им гасим содержимое при смене вкладки
+    void pushOpacity(float opacity);
+    void popOpacity();
+
     // прокрутка и обрезка
     void pushClip(D2D1_RECT_F r);
     void popClip();
     void offset(float dx, float dy);
     void resetOffset();
+    bool visible(D2D1_RECT_F r) const;
+    D2D1_RECT_F clipBounds() const;
 
 private:
+    struct LayoutKey {
+        std::wstring text;
+        Font font;
+        float width;
+        float height;
+        Align align;
+        VAlign valign;
+        float fontSize = 0.f;
+        bool trim = true;
+
+        bool operator==(const LayoutKey&) const = default;
+    };
+    struct LayoutHash {
+        size_t operator()(const LayoutKey& key) const;
+    };
+    struct LayoutEntry {
+        ComPtr<IDWriteTextLayout> layout;
+        D2D1_SIZE_F size;
+        std::list<LayoutKey>::iterator recent;
+    };
+    struct Gradient {
+        D2D1_COLOR_F from;
+        D2D1_COLOR_F to;
+        ComPtr<ID2D1LinearGradientBrush> brush;
+    };
+    struct Glow {
+        D2D1_COLOR_F color;
+        ComPtr<ID2D1RadialGradientBrush> brush;
+    };
+    struct Arc {
+        float radius;
+        float sweep;
+        ComPtr<ID2D1PathGeometry> path;
+    };
+
     IDWriteTextFormat* format(Font font) const;
-    void makeFonts();
+    bool makeFonts();
+    LayoutEntry* layout(const std::wstring& s, Font font, float width, float height,
+                        Align align, VAlign valign, bool trim, float fontSize = 0.f);
+    ID2D1LinearGradientBrush* gradient(const D2D1_COLOR_F& from, const D2D1_COLOR_F& to);
 
     ComPtr<ID2D1Factory> d2d_;
     ComPtr<IDWriteFactory> dwrite_;
     ComPtr<ID2D1HwndRenderTarget> rt_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<IDWriteTextFormat> fonts_[(int)Font::Count];
-    ComPtr<IDWriteInlineObject> ellipsis_;
+    ComPtr<IDWriteInlineObject> ellipsis_[(int)Font::Count];
+    ComPtr<ID2D1StrokeStyle> roundStroke_;
+    ComPtr<ID2D1Layer> layer_;
+    std::list<LayoutKey> recentLayouts_;
+    std::unordered_map<LayoutKey, LayoutEntry, LayoutHash> layouts_;
+    std::vector<Gradient> gradients_;
+    std::vector<Glow> glows_;
+    std::vector<Arc> arcs_;
+    std::vector<D2D1_RECT_F> clips_;
 
     HWND hwnd_ = nullptr;
+    bool fontsReady_ = false;
     float scale_ = 1.0f;
     int clipDepth_ = 0;
+    int layerDepth_ = 0;
     float dx_ = 0.f;
     float dy_ = 0.f;
 };

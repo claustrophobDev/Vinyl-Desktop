@@ -13,7 +13,8 @@ const int kTimeout = -1;   // не ответил
 const int kUdp = -2;       // протокол по udp, обычным пингом не проверить
 
 // миллисекунды до установки tcp соединения
-int tcp(const std::string& host, int port, int timeoutMs = 2500);
+int tcp(const std::string& host, int port, int timeoutMs = 2500,
+        const std::atomic<bool>* cancel = nullptr);
 
 // гоняет все серверы в несколько потоков, колбек зовется из чужого потока.
 // cancel нужен чтобы не ждать всю очередь при выходе из программы

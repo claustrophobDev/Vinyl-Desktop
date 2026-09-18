@@ -1,9 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <string>
 
-// простой синхронный GET на winhttp, зовем его только из рабочего потока
+// снаружи обычный GET, зовем его только из рабочего потока
 namespace http {
 
 struct Response {
@@ -15,6 +16,7 @@ struct Response {
     std::map<std::string, std::string> headers;
 };
 
-Response get(const std::string& url);
+// timeoutMs ограничивает весь запрос, включая загрузку тела и редиректы.
+Response get(const std::string& url, const std::atomic<bool>* cancel = nullptr, int timeoutMs = 20000);
 
 } // namespace http

@@ -1,7 +1,11 @@
 #include "app/AppModel.h"
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "app/Log.h"
 #include "core/Errors.h"
@@ -45,7 +49,14 @@ bool looksLikeSubscription(const std::string& line) {
 } // namespace
 
 AppModel::AppModel() {
-    worker_ = std::thread(&AppModel::worker, this);
+    try {
+        worker_ = std::thread(&AppModel::worker, this, false);
+        pingWorker_ = std::thread(&AppModel::worker, this, true);
+        saveWorker_ = std::thread(&AppModel::saveWorker, this);
+    } catch (...) {
+        stop();
+        throw;
+    }
 }
 
 AppModel::~AppModel() {
@@ -57,42 +68,79 @@ void AppModel::stop() {
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
         queue_.clear();
+        pingQueue_.clear();
     }
     queueReady_.notify_all();
+    saveReady_.notify_all();
     if (worker_.joinable()) worker_.join();
+    if (pingWorker_.joinable()) pingWorker_.join();
+    if (saveWorker_.joinable()) saveWorker_.join();
 
     // поток встал, значит никто больше не позовет колбеки, можно спокойно их убрать
     std::lock_guard<std::mutex> lock(mutex_);
     onChanged_ = nullptr;
     onMessage_ = nullptr;
+    refreshing_.clear();
+    refreshVersions_.clear();
+    pinging_ = false;
 }
 
-void AppModel::post(std::function<void()> job) {
-    if (stopping_.load()) return;
+bool AppModel::post(std::function<void()> job, bool pingJob) {
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        queue_.push_back(std::move(job));
+        if (stopping_.load()) return false;
+        (pingJob ? pingQueue_ : queue_).push_back(std::move(job));
     }
-    queueReady_.notify_one();
+    queueReady_.notify_all();
+    return true;
 }
 
-void AppModel::worker() {
+void AppModel::worker(bool pingJobs) {
+    auto& jobs = pingJobs ? pingQueue_ : queue_;
     for (;;) {
         std::function<void()> job;
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
-            queueReady_.wait(lock, [this] { return stopping_.load() || !queue_.empty(); });
+            queueReady_.wait(lock, [this, &jobs] { return stopping_.load() || !jobs.empty(); });
             if (stopping_.load()) return;
-            job = std::move(queue_.front());
-            queue_.pop_front();
+            job = std::move(jobs.front());
+            jobs.pop_front();
         }
-        job();
+        try {
+            job();
+        } catch (const std::exception& error) {
+            applog::line(std::string("фоновая задача: ") + error.what());
+            say("Не удалось завершить операцию. Попробуйте еще раз");
+        }
+    }
+}
+
+void AppModel::saveWorker() {
+    for (;;) {
+        AppState snapshot;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            saveReady_.wait(lock, [this] { return stopping_.load() || savePending_; });
+            if (!savePending_) return;
+            // несколько быстрых переключений записываем одним снимком
+            saveReady_.wait_for(lock, std::chrono::milliseconds(120), [this] { return stopping_.load(); });
+            snapshot = state_;
+            savePending_ = false;
+        }
+        try {
+            if (!Storage::save(snapshot)) say("Не удалось сохранить настройки на диск");
+        } catch (const std::exception& error) {
+            applog::line(std::string("сохранение настроек: ") + error.what());
+            say("Не удалось сохранить настройки на диск");
+        }
     }
 }
 
 void AppModel::load() {
+    AppState loaded = Storage::load();
     std::lock_guard<std::mutex> lock(mutex_);
-    state_ = Storage::load();
+    state_ = std::move(loaded);
+    pruneServersLocked();
 }
 
 void AppModel::onChanged(std::function<void()> callback) {
@@ -126,6 +174,7 @@ std::set<std::string> AppModel::refreshing() const {
 }
 
 void AppModel::changed() {
+    if (stopping_.load()) return;
     std::function<void()> callback;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -135,6 +184,7 @@ void AppModel::changed() {
 }
 
 void AppModel::say(const std::string& message) {
+    if (stopping_.load()) return;
     std::function<void(const std::string&)> callback;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -144,7 +194,18 @@ void AppModel::say(const std::string& message) {
 }
 
 void AppModel::saveLocked() {
-    Storage::save(state_);
+    savePending_ = true;
+    saveReady_.notify_one();
+}
+
+void AppModel::pruneServersLocked() {
+    std::unordered_set<std::string> ids;
+    ids.reserve(state_.servers.size());
+    for (const Server& server : state_.servers) ids.insert(server.id);
+    if (state_.selectedId != kAutoServerId && !ids.count(state_.selectedId)) {
+        state_.selectedId = kAutoServerId;
+    }
+    std::erase_if(pings_, [&ids](const auto& entry) { return !ids.count(entry.first); });
 }
 
 bool AppModel::findServer(const std::string& id, Server& out) const {
@@ -196,18 +257,19 @@ bool AppModel::pickServer(Server& out) const {
 
 int AppModel::mergeServers(const std::vector<Server>& servers, const std::string& subId) {
     int added = 0;
+    std::unordered_map<std::string, size_t> positions;
+    positions.reserve(state_.servers.size() + servers.size());
+    for (size_t i = 0; i < state_.servers.size(); ++i) positions.emplace(state_.servers[i].id, i);
     for (const Server& server : servers) {
-        bool exists = false;
-        for (Server& old : state_.servers) {
-            if (old.id != server.id) continue;
+        auto it = positions.find(server.id);
+        if (it != positions.end()) {
+            Server& old = state_.servers[it->second];
             // сервер уже есть, просто обновляем данные
             std::string keepSub = old.subscriptionId;
             old = server;
             if (old.subscriptionId.empty()) old.subscriptionId = keepSub;
-            exists = true;
-            break;
-        }
-        if (!exists) {
+        } else {
+            positions.emplace(server.id, state_.servers.size());
             state_.servers.push_back(server);
             added++;
         }
@@ -279,9 +341,10 @@ void AppModel::addFromText(const std::string& text) {
 
 void AppModel::refresh(const std::string& subId) {
     std::string url;
+    uint64_t version = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (refreshing_.count(subId) > 0) return;
+        if (stopping_.load() || refreshing_.count(subId) > 0) return;
         for (const Subscription& sub : state_.subscriptions) {
             if (sub.id == subId) {
                 url = sub.url;
@@ -290,56 +353,73 @@ void AppModel::refresh(const std::string& subId) {
         }
         if (url.empty()) return;
         refreshing_.insert(subId);
+        version = ++nextRefresh_;
+        refreshVersions_[subId] = version;
     }
     changed();
 
-    post([this, subId, url] {
-        http::Response response = http::get(url);
-
+    if (!post([this, subId, url, version] {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = refreshVersions_.find(subId);
+            if (stopping_.load() || it == refreshVersions_.end() || it->second != version) return;
+        }
         std::string message;
-        if (!response.ok) {
-            message = response.error;
-        } else {
-            std::vector<Server> servers = LinkParser::parseSubscription(response.body, subId);
-            if (servers.empty()) {
-                message = "В подписке нет поддерживаемых серверов";
+        try {
+            http::Response response = http::get(url, &stopping_);
+            if (!response.ok) {
+                message = response.error;
             } else {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::vector<Server> servers = LinkParser::parseSubscription(response.body, subId);
+                if (servers.empty()) {
+                    message = "В подписке нет поддерживаемых серверов";
+                } else {
+                    auto info = parseUserInfo(response.headers["subscription-userinfo"]);
+                    std::string title = parseTitle(response.headers["profile-title"]);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    auto pending = refreshVersions_.find(subId);
+                    auto sub = std::find_if(state_.subscriptions.begin(), state_.subscriptions.end(),
+                        [&subId](const Subscription& item) { return item.id == subId; });
+                    // ответ старого запроса не должен возвращать удаленную подписку
+                    if (stopping_.load() || pending == refreshVersions_.end() ||
+                        pending->second != version || sub == state_.subscriptions.end()) return;
 
-                // серверы этой подписки заменяем целиком, чужие не трогаем
-                std::vector<Server> keep;
-                for (const Server& s : state_.servers) {
-                    if (s.subscriptionId != subId) keep.push_back(s);
+                    std::erase_if(state_.servers, [&subId](const Server& server) {
+                        return server.subscriptionId == subId;
+                    });
+                    mergeServers(servers, subId);
+                    pruneServersLocked();
+                    sub->updatedAt = fmt::nowMs();
+                    if (!title.empty()) sub->name = title;
+                    sub->uploadBytes = info["upload"];
+                    sub->downloadBytes = info["download"];
+                    sub->totalBytes = info["total"];
+                    constexpr long long maxExpire = (std::numeric_limits<long long>::max)() / 1000;
+                    sub->expireAt = std::clamp(info["expire"], 0ll, maxExpire) * 1000;
+                    saveLocked();
+                    message = "Обновлено серверов: " + std::to_string(servers.size());
                 }
-                state_.servers = keep;
-                mergeServers(servers, subId);
-
-                std::map<std::string, long long> info = parseUserInfo(response.headers["subscription-userinfo"]);
-                std::string title = parseTitle(response.headers["profile-title"]);
-
-                for (Subscription& sub : state_.subscriptions) {
-                    if (sub.id != subId) continue;
-                    sub.updatedAt = fmt::nowMs();
-                    if (!title.empty()) sub.name = title;
-                    sub.uploadBytes = info["upload"];
-                    sub.downloadBytes = info["download"];
-                    sub.totalBytes = info["total"];
-                    sub.expireAt = info["expire"] * 1000;
-                    break;
-                }
-                saveLocked();
-                message = "Обновлено серверов: " + std::to_string(servers.size());
             }
+        } catch (const std::exception& error) {
+            applog::line(std::string("ошибка обновления подписки: ") + error.what());
+            message = "Не удалось прочитать подписку. Попробуйте еще раз";
         }
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            auto it = refreshVersions_.find(subId);
+            if (it == refreshVersions_.end() || it->second != version) return;
+            refreshVersions_.erase(it);
             refreshing_.erase(subId);
         }
         applog::line("подписка обновлена: " + message);
         say(message);
         changed();
-    });
+    })) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        refreshVersions_.erase(subId);
+        refreshing_.erase(subId);
+    }
 }
 
 void AppModel::refreshAll() {
@@ -365,6 +445,9 @@ void AppModel::deleteSubscription(const std::string& subId) {
             if (sub.id != subId) subs.push_back(sub);
         }
         state_.subscriptions = subs;
+        refreshing_.erase(subId);
+        refreshVersions_.erase(subId);
+        pruneServersLocked();
         saveLocked();
     }
     changed();
@@ -378,7 +461,7 @@ void AppModel::deleteServer(const std::string& id) {
             if (s.id != id) keep.push_back(s);
         }
         state_.servers = keep;
-        if (state_.selectedId == id) state_.selectedId = kAutoServerId;
+        pruneServersLocked();
         saveLocked();
     }
     changed();
@@ -387,46 +470,67 @@ void AppModel::deleteServer(const std::string& id) {
 void AppModel::select(const std::string& id) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.selectedId == id) return;
+        if (id != kAutoServerId && std::none_of(state_.servers.begin(), state_.servers.end(),
+                [&id](const Server& server) { return server.id == id && server.unsupported.empty(); })) return;
         state_.selectedId = id;
         saveLocked();
     }
-    changed();
+    setNeedReconnect(true);
 }
 
 void AppModel::pingAll() {
     std::vector<Server> servers;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (pinging_) return;
+        if (stopping_.load() || pinging_ || state_.servers.empty()) return;
         pinging_ = true;
         servers = state_.servers;
     }
     changed();
 
-    post([this, servers] {
-        ping::all(servers, [this](std::string id, int ms) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                pings_[id] = ms;
-            }
-            changed();
-        }, &stopping_);
+    if (!post([this, servers = std::move(servers)] {
+        auto lastUpdate = std::chrono::steady_clock::now();
+        try {
+            ping::all(servers, [this, &lastUpdate](std::string id, int ms) {
+                bool notify = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (stopping_.load()) return;
+                    pings_[id] = ms;
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - lastUpdate >= std::chrono::milliseconds(80)) {
+                        lastUpdate = now;
+                        notify = true;
+                    }
+                }
+                if (notify) changed();
+            }, &stopping_);
+        } catch (const std::exception& error) {
+            applog::line(std::string("ошибка проверки серверов: ") + error.what());
+            say("Не удалось проверить все серверы");
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            pruneServersLocked();
             pinging_ = false;
         }
         changed();
-    });
+    }, true)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pinging_ = false;
+    }
 }
 
 void AppModel::setNeedReconnect(bool on) {
-    needReconnect_ = on;
+    needReconnect_.store(on);
     changed();
 }
 
 void AppModel::setAppMode(AppMode mode) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.routing.appMode == mode) return;
         state_.routing.appMode = mode;
         saveLocked();
     }
@@ -452,15 +556,19 @@ bool AppModel::addDomain(const std::string& domain) {
         say("Не похоже на адрес сайта");
         return false;
     }
+    bool duplicate = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         std::vector<std::string>& list = state_.routing.directDomains;
-        if (std::find(list.begin(), list.end(), clean) != list.end()) {
-            say("Такой сайт уже есть");
-            return false;
+        duplicate = std::find(list.begin(), list.end(), clean) != list.end();
+        if (!duplicate) {
+            list.push_back(clean);
+            saveLocked();
         }
-        list.push_back(clean);
-        saveLocked();
+    }
+    if (duplicate) {
+        say("Такой сайт уже есть");
+        return false;
     }
     setNeedReconnect(true);
     return true;
@@ -479,6 +587,7 @@ void AppModel::removeDomain(const std::string& domain) {
 void AppModel::setBypassBanks(bool on) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.routing.bypassBanks == on) return;
         state_.routing.bypassBanks = on;
         saveLocked();
     }
@@ -488,6 +597,7 @@ void AppModel::setBypassBanks(bool on) {
 void AppModel::setDirectRuSites(bool on) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.routing.directRuSites == on) return;
         state_.routing.directRuSites = on;
         saveLocked();
     }
@@ -497,6 +607,7 @@ void AppModel::setDirectRuSites(bool on) {
 void AppModel::setIpv6(bool on) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.ipv6 == on) return;
         state_.settings.ipv6 = on;
         saveLocked();
     }
@@ -506,6 +617,7 @@ void AppModel::setIpv6(bool on) {
 void AppModel::setDns(RemoteDns dns) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.dns == dns) return;
         state_.settings.dns = dns;
         saveLocked();
     }
@@ -515,6 +627,7 @@ void AppModel::setDns(RemoteDns dns) {
 void AppModel::setAutoConnect(bool on) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.autoConnect == on) return;
         state_.settings.autoConnect = on;
         saveLocked();
     }

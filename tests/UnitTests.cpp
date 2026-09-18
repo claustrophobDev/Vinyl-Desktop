@@ -498,6 +498,19 @@ void testStorage() {
         R"({"servers":[{"id":"1"},{"id":"2","protocol":"VLESS","link":"vless://x@h:1"}]})");
     EQ((long long)partial.servers.size(), 1);
     EQ(partial.servers[0].id, "2");
+
+    AppState numbers = Storage::fromJson(R"({"subscriptions":[{"id":"s","url":"https://example.invalid",
+        "upload":-5,"download":1e100,"total":18446744073709551615}],"selectedId":"missing"})");
+    EQ(numbers.subscriptions[0].uploadBytes, 0);
+    EQ(numbers.subscriptions[0].downloadBytes, 0);
+    CHECK(numbers.subscriptions[0].totalBytes > 0);
+    EQ(numbers.selectedId, "auto");
+    state.servers.push_back(server);
+    state.subscriptions.push_back(sub);
+    AppState duplicates = Storage::fromJson(Storage::toJson(state));
+    EQ(duplicates.servers.size(), 1);
+    EQ(duplicates.subscriptions.size(), 1);
+    EQ(fmt::date(9223372036854775807ll), L"");
 }
 
 // --- форматирование ---

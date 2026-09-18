@@ -1,0 +1,616 @@
+#include "core/LinkParser.h"
+
+#include <set>
+
+#include "core/Errors.h"
+#include "core/Flags.h"
+#include "core/ProxyUri.h"
+#include "core/Text.h"
+
+namespace LinkParser {
+namespace {
+
+struct Scheme {
+    const char* name;
+    Protocol protocol;
+};
+
+const Scheme kSchemes[] = {
+    { "vless",     Protocol::Vless },
+    { "vmess",     Protocol::Vmess },
+    { "trojan",    Protocol::Trojan },
+    { "ss",        Protocol::Shadowsocks },
+    { "hysteria2", Protocol::Hysteria2 },
+    { "hy2",       Protocol::Hysteria2 },
+    { "tuic",      Protocol::Tuic },
+    { "wireguard", Protocol::WireGuard },
+    { "wg",        Protocol::WireGuard },
+};
+
+bool schemeOf(const std::string& link, Protocol& out) {
+    std::string scheme = text::lower(text::before(link, "://", ""));
+    if (scheme.empty()) return false;
+    for (const Scheme& s : kSchemes) {
+        if (scheme == s.name) {
+            out = s.protocol;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool knownFingerprint(const std::string& fp) {
+    static const char* list[] = {
+        "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"
+    };
+    for (const char* item : list) {
+        if (fp == item) return true;
+    }
+    return false;
+}
+
+void checkAddress(const std::string& host, int port) {
+    if (text::trim(host).empty()) throw LinkError("В ссылке не указан адрес сервера");
+    if (port < 1 || port > 65535) throw LinkError("В ссылке не указан порт");
+}
+
+Json outbound(const char* type, const std::string& host, int port) {
+    Json out = Json::object();
+    out["type"] = type;
+    out["tag"] = kProxyTag;
+    out["server"] = host;
+    out["server_port"] = port;
+    return out;
+}
+
+// если внутри кинули "не поддерживается", сервер все равно показываем но серым
+template <class Build>
+ParsedLink make(Protocol protocol, const std::string& name, const std::string& host, int port,
+                bool endpoint, Build build) {
+    ParsedLink link;
+    link.protocol = protocol;
+    link.name = name;
+    link.host = host;
+    link.port = port;
+    link.isEndpoint = endpoint;
+    try {
+        link.outbound = build();
+    } catch (const NotSupportedError& e) {
+        link.unsupported = e.what();
+    }
+    return link;
+}
+
+std::vector<std::string> commaList(const std::string& value) {
+    std::vector<std::string> out;
+    for (const std::string& part : text::split(value, ',')) {
+        std::string item = text::trim(part);
+        if (!item.empty()) out.push_back(item);
+    }
+    return out;
+}
+
+std::string fixPath(const std::string& path) {
+    std::string p = text::trim(path);
+    if (!p.empty() && p[0] == '/') return p;
+    return "/" + p;
+}
+
+Json http(const Params& p) {
+    Json t = Json::object();
+    t["type"] = "http";
+    std::vector<std::string> hosts = commaList(p.q("host"));
+    if (!hosts.empty()) t["host"] = hosts;
+    std::string path = p.q("path");
+    if (!path.empty()) t["path"] = fixPath(path);
+    return t;
+}
+
+Json ws(const Params& p) {
+    // в path бывает ?ed=2048, это early data, в sing-box оно отдельным полем
+    std::string fullPath = p.qOr({ "path" }, "/");
+    std::string path = fullPath;
+    int earlyData = 0;
+
+    size_t question = fullPath.find('?');
+    if (question != std::string::npos) {
+        std::vector<std::string> rest;
+        for (const std::string& param : text::split(fullPath.substr(question + 1), '&')) {
+            if (text::startsWith(param, "ed=")) {
+                int ed = text::toInt(param.substr(3), -1);
+                if (ed >= 0) {
+                    earlyData = ed;
+                    continue;
+                }
+            }
+            if (!param.empty()) rest.push_back(param);
+        }
+        path = fullPath.substr(0, question);
+        for (size_t i = 0; i < rest.size(); i++) {
+            path += (i == 0 ? "?" : "&") + rest[i];
+        }
+    }
+
+    Json t = Json::object();
+    t["type"] = "ws";
+    t["path"] = fixPath(path);
+    std::string host = p.q("host");
+    if (!host.empty()) {
+        Json headers = Json::object();
+        headers["Host"] = host;
+        t["headers"] = headers;
+    }
+    if (earlyData > 0) {
+        t["max_early_data"] = earlyData;
+        t["early_data_header_name"] = "Sec-WebSocket-Protocol";
+    }
+    return t;
+}
+
+// null значит транспорта нет, это обычный tcp
+Json transport(const Params& p) {
+    std::string type = text::lower(p.qOr({ "type", "net" }, "tcp"));
+
+    if (type == "tcp" || type == "raw" || type == "none") {
+        if (text::lower(p.q("headerType")) == "http") return http(p);
+        return Json();
+    }
+    if (type == "ws" || type == "websocket") return ws(p);
+    if (type == "grpc" || type == "gun") {
+        Json t = Json::object();
+        t["type"] = "grpc";
+        t["service_name"] = p.q({ "serviceName", "path" });
+        return t;
+    }
+    if (type == "httpupgrade") {
+        Json t = Json::object();
+        t["type"] = "httpupgrade";
+        t["path"] = fixPath(p.q("path"));
+        std::string host = p.q("host");
+        if (!host.empty()) t["host"] = host;
+        return t;
+    }
+    if (type == "http" || type == "h2") return http(p);
+    if (type == "quic") {
+        Json t = Json::object();
+        t["type"] = "quic";
+        return t;
+    }
+    if (type == "xhttp" || type == "splithttp") throw NotSupportedError("XHTTP не поддерживается ядром sing-box");
+    if (type == "kcp" || type == "mkcp") throw NotSupportedError("mKCP не поддерживается ядром sing-box");
+    throw NotSupportedError("Транспорт " + type + " не поддерживается");
+}
+
+Json quicTls(const Params& p, const std::string& host, const char* defaultAlpn) {
+    Json tls = Json::object();
+    tls["enabled"] = true;
+
+    std::string sni = p.q({ "sni", "peer" });
+    if (sni.empty() && !text::isIp(host)) sni = host;
+    if (!sni.empty()) tls["server_name"] = sni;
+
+    if (p.flag({ "insecure", "allowInsecure", "allow_insecure" })) tls["insecure"] = true;
+
+    std::vector<std::string> alpn = commaList(p.q("alpn"));
+    if (alpn.empty() && defaultAlpn != nullptr) alpn.push_back(defaultAlpn);
+    if (!alpn.empty()) tls["alpn"] = alpn;
+    return tls;
+}
+
+// null значит tls не нужен
+Json tls(const Params& p, const std::string& host, bool forceTls) {
+    std::string security = text::lower(p.q("security"));
+    bool enabled = forceTls;
+    if (security == "tls" || security == "reality" || security == "xtls") enabled = true;
+    else if (security == "none") enabled = false;
+    if (!enabled) return Json();
+
+    Json out = Json::object();
+    out["enabled"] = true;
+
+    std::string sni = p.q({ "sni", "peer", "serverName" });
+    if (sni.empty()) {
+        std::string hostHeader = p.q("host");
+        sni = text::trim(text::before(hostHeader, ",", hostHeader));
+    }
+    if (sni.empty() && !text::isIp(host)) sni = host;
+    if (!sni.empty()) out["server_name"] = sni;
+
+    if (p.flag({ "allowInsecure", "insecure", "allow_insecure" })) out["insecure"] = true;
+
+    std::vector<std::string> alpn = commaList(p.q("alpn"));
+    if (!alpn.empty()) out["alpn"] = alpn;
+
+    // fp=none значит без utls, всякие непонятные значения заменяем на chrome
+    std::string rawFp = text::lower(p.q({ "fp", "fingerprint" }));
+    std::string fp;
+    if (!rawFp.empty() && rawFp != "none") fp = knownFingerprint(rawFp) ? rawFp : "chrome";
+
+    if (security == "reality") {
+        std::string pbk = p.q({ "pbk", "publicKey" });
+        if (pbk.empty()) throw LinkError("В Reality-ссылке нет публичного ключа");
+
+        // reality без utls ядро не запускает
+        Json utls = Json::object();
+        utls["enabled"] = true;
+        utls["fingerprint"] = fp.empty() ? "chrome" : fp;
+        out["utls"] = utls;
+
+        Json reality = Json::object();
+        reality["enabled"] = true;
+        reality["public_key"] = pbk;
+        std::string shortId = p.q({ "sid", "shortId" });
+        if (!shortId.empty()) reality["short_id"] = shortId;
+        out["reality"] = reality;
+    } else if (!fp.empty()) {
+        Json utls = Json::object();
+        utls["enabled"] = true;
+        utls["fingerprint"] = fp;
+        out["utls"] = utls;
+    }
+    return out;
+}
+
+ParsedLink vless(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    std::string uuid = text::trim(text::urlDecode(u.userInfo));
+    checkAddress(u.host, u.port);
+    if (uuid.empty()) throw LinkError("В ссылке нет UUID");
+
+    return make(Protocol::Vless, u.name, u.host, u.port, false, [&] {
+        Json out = outbound("vless", u.host, u.port);
+        out["uuid"] = uuid;
+        if (text::startsWith(u.q("flow"), "xtls-rprx-vision")) out["flow"] = "xtls-rprx-vision";
+        out["packet_encoding"] = "xudp";
+        Json t = transport(u);
+        if (!t.is_null()) out["transport"] = t;
+        Json s = tls(u, u.host, false);
+        if (!s.is_null()) out["tls"] = s;
+        return out;
+    });
+}
+
+// у vmess все лежит в json и значения бывают то строкой то числом
+std::string field(const Json& json, const char* key) {
+    auto it = json.find(key);
+    if (it == json.end() || it->is_null()) return std::string();
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_boolean()) return it->get<bool>() ? "true" : "false";
+    if (it->is_number_integer()) return std::to_string(it->get<long long>());
+    if (it->is_number()) return std::to_string((long long)it->get<double>());
+    return std::string();
+}
+
+ParsedLink vmess(const std::string& link) {
+    std::string rest = text::after(link, "://", "");
+    std::string encoded = text::trim(text::before(rest, "#", rest));
+
+    std::string decoded;
+    if (!text::fromBase64(encoded, decoded)) throw LinkError("Некорректная VMess-ссылка");
+    Json json;
+    try {
+        json = Json::parse(decoded);
+    } catch (const std::exception&) {
+        throw LinkError("Некорректная VMess-ссылка");
+    }
+    if (!json.is_object()) throw LinkError("Некорректная VMess-ссылка");
+
+    std::string host = text::trim(field(json, "add"));
+    int port = text::toInt(field(json, "port"), -1);
+    std::string uuid = text::trim(field(json, "id"));
+    checkAddress(host, port);
+    if (uuid.empty()) throw LinkError("В ссылке нет UUID");
+
+    // перекладываем в такие же параметры как у vless и дальше общий код
+    std::string net = text::lower(field(json, "net"));
+    if (net.empty()) net = "tcp";
+
+    Params p;
+    p.map["security"] = text::lower(field(json, "tls")) == "tls" ? "tls" : "";
+    p.map["sni"] = field(json, "sni");
+    p.map["alpn"] = field(json, "alpn");
+    p.map["fp"] = field(json, "fp");
+    p.map["type"] = (net == "h2") ? "http" : net;
+    p.map["host"] = field(json, "host");
+    p.map["path"] = field(json, "path");
+    p.map["servicename"] = field(json, "path");
+    p.map["headertype"] = field(json, "type");
+    p.map["allowinsecure"] = field(json, "allowInsecure");
+
+    return make(Protocol::Vmess, text::trim(field(json, "ps")), host, port, false, [&] {
+        Json out = outbound("vmess", host, port);
+        out["uuid"] = uuid;
+        std::string scy = text::trim(field(json, "scy"));
+        out["security"] = scy.empty() ? "auto" : scy;
+        out["alter_id"] = text::toInt(field(json, "aid"), 0);
+        Json t = transport(p);
+        if (!t.is_null()) out["transport"] = t;
+        Json s = tls(p, host, false);
+        if (!s.is_null()) out["tls"] = s;
+        return out;
+    });
+}
+
+ParsedLink trojan(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    std::string password = text::urlDecode(u.userInfo);
+    checkAddress(u.host, u.port);
+    if (password.empty()) throw LinkError("В ссылке нет пароля");
+
+    return make(Protocol::Trojan, u.name, u.host, u.port, false, [&] {
+        Json out = outbound("trojan", u.host, u.port);
+        out["password"] = password;
+        Json t = transport(u);
+        if (!t.is_null()) out["transport"] = t;
+        Json s = tls(u, u.host, true);
+        if (!s.is_null()) out["tls"] = s;
+        return out;
+    });
+}
+
+ParsedLink shadowsocks(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    std::string host = u.host;
+    int port = u.port;
+    std::string creds;
+
+    if (!u.userInfo.empty()) {
+        // ss://method:pass@host:port или ss://base64(method:pass)@host:port
+        std::string info = text::urlDecode(u.userInfo);
+        if (text::contains(info, ':')) creds = info;
+        else if (!text::fromBase64(info, creds)) throw LinkError("Некорректная Shadowsocks-ссылка");
+    } else {
+        // старый формат, вообще все в base64
+        std::string rest = text::after(link, "://", "");
+        rest = text::before(rest, "#", rest);
+        rest = text::before(rest, "?", rest);
+        while (!rest.empty() && rest.back() == '/') rest.pop_back();
+
+        std::string decoded;
+        if (!text::fromBase64(rest, decoded)) throw LinkError("Некорректная Shadowsocks-ссылка");
+        creds = text::beforeLast(decoded, '@');
+        ProxyUri::splitHostPort(text::afterLast(decoded, '@'), host, port);
+    }
+
+    std::string method = text::trim(text::before(creds, ":", creds));
+    std::string password = text::after(creds, ":", "");
+    checkAddress(host, port);
+    if (method.empty() || password.empty()) throw LinkError("Некорректная Shadowsocks-ссылка");
+
+    return make(Protocol::Shadowsocks, u.name, host, port, false, [&] {
+        Json out = outbound("shadowsocks", host, port);
+        out["method"] = method;
+        out["password"] = password;
+
+        std::string plugin = u.q("plugin");
+        if (!plugin.empty()) {
+            std::string name = text::trim(text::before(plugin, ";", plugin));
+            if (name == "simple-obfs") name = "obfs-local";
+            if (name != "obfs-local" && name != "v2ray-plugin") {
+                throw NotSupportedError("Плагин " + name + " не поддерживается");
+            }
+            out["plugin"] = name;
+            out["plugin_opts"] = text::after(plugin, ";", "");
+        }
+        return out;
+    });
+}
+
+ParsedLink hysteria2(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    int port = (u.port >= 1 && u.port <= 65535) ? u.port : 443;
+    checkAddress(u.host, port);
+    std::string password = text::urlDecode(u.userInfo);
+
+    return make(Protocol::Hysteria2, u.name, u.host, port, false, [&] {
+        Json out = outbound("hysteria2", u.host, port);
+        if (!password.empty()) out["password"] = password;
+
+        // port hopping, mport=20000-30000 надо превратить в "20000:30000"
+        std::vector<std::string> ports;
+        for (const std::string& item : text::split(u.q("mport"), ',')) {
+            std::string range = text::trim(item);
+            for (char& c : range) {
+                if (c == '-') c = ':';
+            }
+            if (range.empty()) continue;
+            if (!text::contains(range, ':')) range = range + ":" + range;
+            ports.push_back(range);
+        }
+        if (!ports.empty()) {
+            out.erase("server_port");
+            out["server_ports"] = ports;
+        }
+
+        if (text::lower(u.q("obfs")) == "salamander") {
+            Json obfs = Json::object();
+            obfs["type"] = "salamander";
+            obfs["password"] = u.q({ "obfs-password", "obfsPassword" });
+            out["obfs"] = obfs;
+        }
+        out["tls"] = quicTls(u, u.host, nullptr);
+        return out;
+    });
+}
+
+ParsedLink tuic(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    checkAddress(u.host, u.port);
+    std::string info = text::urlDecode(u.userInfo);
+    std::string uuid = text::trim(text::before(info, ":", info));
+    if (uuid.empty()) throw LinkError("В ссылке нет UUID");
+
+    return make(Protocol::Tuic, u.name, u.host, u.port, false, [&] {
+        Json out = outbound("tuic", u.host, u.port);
+        out["uuid"] = uuid;
+        std::string password = text::after(info, ":", "");
+        if (!password.empty()) out["password"] = password;
+        out["congestion_control"] = text::lower(u.qOr({ "congestion_control", "congestion" }, "bbr"));
+        std::string relay = text::lower(u.q("udp_relay_mode"));
+        if (relay == "native" || relay == "quic") out["udp_relay_mode"] = relay;
+        out["tls"] = quicTls(u, u.host, "h3");
+        return out;
+    });
+}
+
+// reserved бывает как "1,2,3" или как base64 из 3 байт
+Json reservedOf(const std::string& value) {
+    if (value.empty()) return Json();
+
+    std::vector<int> nums;
+    for (const std::string& part : text::split(value, ',')) {
+        int n = text::toInt(part, -1);
+        if (n >= 0) nums.push_back(n);
+    }
+    if (nums.size() == 3) return Json(nums);
+
+    std::string bytes;
+    if (text::fromBase64(text::trim(value), bytes) && bytes.size() == 3) {
+        Json out = Json::array();
+        for (int i = 0; i < 3; i++) {
+            out.push_back((int)(unsigned char)bytes[(size_t)i]);
+        }
+        return out;
+    }
+    return Json();
+}
+
+// формат wireguard://<приватный ключ>@<хост>:<порт>?publickey=..&address=..&reserved=..
+ParsedLink wireguard(const std::string& link) {
+    ProxyUri u = ProxyUri::parse(link);
+    checkAddress(u.host, u.port);
+
+    std::string privateKey = text::trim(text::urlDecode(u.userInfo));
+    if (privateKey.empty()) throw LinkError("В ссылке нет приватного ключа");
+    std::string publicKey = u.q({ "publickey", "public_key", "peerpublickey", "pubkey" });
+    if (publicKey.empty()) throw LinkError("В ссылке нет публичного ключа пира");
+    std::vector<std::string> addresses = commaList(u.q({ "address", "ip", "addresses" }));
+    if (addresses.empty()) throw LinkError("В ссылке нет адреса интерфейса");
+
+    return make(Protocol::WireGuard, u.name, u.host, u.port, true, [&] {
+        Json allowed = Json::array();
+        allowed.push_back("0.0.0.0/0");
+        allowed.push_back("::/0");
+
+        Json peer = Json::object();
+        peer["address"] = u.host;
+        peer["port"] = u.port;
+        peer["public_key"] = publicKey;
+        peer["allowed_ips"] = allowed;
+
+        std::string psk = u.q({ "presharedkey", "pre_shared_key", "psk" });
+        if (!psk.empty()) peer["pre_shared_key"] = psk;
+        Json reserved = reservedOf(u.q("reserved"));
+        if (!reserved.is_null()) peer["reserved"] = reserved;
+        int keepalive = text::toInt(u.q({ "keepalive", "persistent_keepalive" }), 0);
+        if (keepalive > 0) peer["persistent_keepalive_interval"] = keepalive;
+
+        Json peers = Json::array();
+        peers.push_back(peer);
+
+        Json out = Json::object();
+        out["type"] = "wireguard";
+        out["tag"] = kProxyTag;
+        out["mtu"] = text::toInt(u.q("mtu"), 1408);
+        out["address"] = addresses;
+        out["private_key"] = privateKey;
+        out["peers"] = peers;
+        return out;
+    });
+}
+
+} // namespace
+
+bool isProxyLink(const std::string& s) {
+    Protocol protocol;
+    return schemeOf(s, protocol);
+}
+
+ParsedLink parse(const std::string& link) {
+    std::string s = text::trim(link);
+    Protocol protocol;
+    if (!schemeOf(s, protocol)) throw LinkError("Неизвестный тип ссылки");
+
+    switch (protocol) {
+    case Protocol::Vless:       return vless(s);
+    case Protocol::Vmess:       return vmess(s);
+    case Protocol::Trojan:      return trojan(s);
+    case Protocol::Shadowsocks: return shadowsocks(s);
+    case Protocol::Hysteria2:   return hysteria2(s);
+    case Protocol::Tuic:        return tuic(s);
+    case Protocol::WireGuard:   return wireguard(s);
+    }
+    throw LinkError("Неизвестный тип ссылки");
+}
+
+Proxy toProxy(const std::string& link) {
+    ParsedLink parsed = parse(link);
+    if (parsed.outbound.is_null()) {
+        throw NotSupportedError(parsed.unsupported.empty() ? "Сервер не поддерживается" : parsed.unsupported);
+    }
+    Proxy proxy;
+    proxy.json = parsed.outbound;
+    proxy.isEndpoint = parsed.isEndpoint;
+    return proxy;
+}
+
+bool toServer(const std::string& link, const std::string& subId, Server& out) {
+    ParsedLink parsed;
+    try {
+        parsed = parse(link);
+    } catch (const std::exception&) {
+        return false;
+    }
+
+    std::string name = text::trim(parsed.name);
+    if (name.empty()) name = std::string(protocolLabel(parsed.protocol)) + " " + parsed.host;
+
+    std::string flag;
+    std::string clean;
+    Flags::split(name, flag, clean);
+
+    out.id = text::sha1Short((subId.empty() ? std::string("manual") : subId) + "|" + text::trim(link));
+    out.name = clean;
+    out.protocol = parsed.protocol;
+    out.host = parsed.host;
+    out.port = parsed.port;
+    out.link = text::trim(link);
+    out.flag = flag;
+    out.subscriptionId = subId;
+    out.unsupported = parsed.unsupported;
+    return true;
+}
+
+std::vector<Server> parseSubscription(const std::string& body, const std::string& subId) {
+    std::string raw = text::trim(body);
+    const std::string bom = "\xEF\xBB\xBF";
+    if (text::startsWith(raw, bom)) raw = raw.substr(bom.size());
+
+    bool hasLinks = false;
+    for (const std::string& line : text::split(raw, '\n')) {
+        if (isProxyLink(text::trim(line))) {
+            hasLinks = true;
+            break;
+        }
+    }
+
+    std::string content = raw;
+    if (!hasLinks) {
+        std::string decoded;
+        if (text::fromBase64(raw, decoded)) content = decoded;
+    }
+
+    std::vector<Server> servers;
+    std::set<std::string> seen;
+    for (const std::string& line : text::split(content, '\n')) {
+        std::string item = text::trim(line);
+        if (!isProxyLink(item)) continue;
+        Server server;
+        if (!toServer(item, subId, server)) continue;
+        if (!seen.insert(server.id).second) continue;
+        servers.push_back(server);
+    }
+    return servers;
+}
+
+} // namespace LinkParser

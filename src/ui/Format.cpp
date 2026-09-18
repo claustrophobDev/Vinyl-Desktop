@@ -70,6 +70,7 @@ std::wstring ago(long long timestampMs) {
 
 std::wstring date(long long timestampMs) {
     if (timestampMs <= 0) return L"";
+    if (timestampMs > 253402300799999ll) return L"";
     // из миллисекунд обратно в виндовое время
     ULARGE_INTEGER value;
     value.QuadPart = (unsigned long long)timestampMs * 10000ull + 116444736000000000ull;
@@ -79,7 +80,7 @@ std::wstring date(long long timestampMs) {
 
     SYSTEMTIME utc, local;
     if (!FileTimeToSystemTime(&ft, &utc)) return L"";
-    SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local);
+    if (!SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) return L"";
 
     static const wchar_t* months[] = {
         L"янв", L"фев", L"мар", L"апр", L"мая", L"июн",

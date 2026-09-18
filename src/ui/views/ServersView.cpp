@@ -4,136 +4,164 @@
 #include "ui/Format.h"
 #include "ui/Theme.h"
 
+#include <algorithm>
+#include <climits>
+
 using w::alpha;
+
+void ServersView::prepare(const ViewContext& c) {
+    if (!dirty_ && search_ == c.serverSearch) return;
+    dirty_ = false;
+    search_ = c.serverSearch;
+    std::wstring query = search_;
+    CharLowerBuffW(query.data(), static_cast<DWORD>(query.size()));
+    groups_.clear();
+    manual_.clear();
+    found_ = 0;
+    for (const auto& sub : c.state.subscriptions) groups_[sub.id];
+    for (size_t i = 0; i < c.state.servers.size(); ++i) {
+        const auto& server = c.state.servers[i];
+        if (!query.empty()) {
+            std::wstring label = text::wide(server.name + " " + server.host + " " + protocolLabel(server.protocol));
+            CharLowerBuffW(label.data(), static_cast<DWORD>(label.size()));
+            if (label.find(query) == std::wstring::npos) continue;
+        }
+        auto group = groups_.find(server.subscriptionId);
+        if (group == groups_.end()) manual_.push_back(i);
+        else group->second.push_back(i);
+        ++found_;
+    }
+}
 
 float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
     Painter& p = c.p;
     const AppState& state = c.state;
-
-    float headerHeight = p.dp(52.f);
-    size_t count = state.servers.size();
-    std::wstring subtitle = count > 0 ? std::to_wstring(count) + L" " + fmt::serversWord(count) : L"";
-    w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right - p.dp(160.f), area.top + headerHeight),
+    prepare(c);
+    const size_t count = state.servers.size();
+    std::wstring subtitle = c.serverSearch.empty() ? std::to_wstring(count) + L" " + fmt::serversWord(count) :
+                            std::to_wstring(found_) + L" из " + std::to_wstring(count);
+    if (c.pinging) subtitle += L" · проверяем пинг";
+    w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right - p.dp(220.f), area.top + p.dp(52.f)),
                     L"Серверы", subtitle);
-
-    float buttonR = p.dp(21.f);
-    float cy = area.top + headerHeight / 2.f;
+    const float buttonR = p.dp(21.f);
+    const float cy = area.top + p.dp(26.f);
     float bx = area.right - buttonR;
+    w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::add, ActAddOpen,
+                    theme::text, theme::accent);
+    bx -= p.dp(52.f);
     w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::paste, ActPaste,
-                    D2D1::ColorF(D2D1::ColorF::White), theme::accent);
+                    theme::textSecond, theme::surface);
     if (!state.subscriptions.empty()) {
-        bx -= buttonR * 2 + p.dp(10.f);
+        bx -= p.dp(52.f);
         w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::refresh, ActRefreshAll,
-                        c.refreshing.empty() ? theme::text : theme::accentBright, theme::surface);
+                        c.refreshing.empty() ? theme::textSecond : theme::accentBright, theme::surface);
     }
     if (count > 0) {
-        bx -= buttonR * 2 + p.dp(10.f);
+        bx -= p.dp(52.f);
         w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::stopwatch, ActPingAll,
-                        c.pinging ? theme::accentBright : theme::text, theme::surface);
+                        c.pinging ? theme::accentBright : theme::textSecond, theme::surface);
     }
-
-    D2D1_RECT_F list = D2D1::RectF(area.left, area.top + headerHeight + p.dp(10.f), area.right, area.bottom);
     if (state.servers.empty() && state.subscriptions.empty()) {
-        drawEmpty(c, list);
+        drawEmpty(c, D2D1::RectF(area.left, area.top + p.dp(62.f), area.right, area.bottom));
         return 0.f;
     }
 
-    p.pushClip(list);
-    float dy = -c.scroll;
-    p.offset(0, dy);
-    c.ui.offsetY = dy;
-
-    float y = list.top;
-    float rowHeight = p.dp(66.f);
-
-    D2D1_RECT_F autoRow = D2D1::RectF(list.left, y, list.right - p.dp(10.f), y + rowHeight);
-    bool autoSelected = state.selectedId == kAutoServerId;
-    w::cardButton(c.ui, autoRow, ActAutoSelect, autoSelected);
-    float acy = (autoRow.top + autoRow.bottom) / 2.f;
-    p.circle(D2D1::Point2F(autoRow.left + p.dp(34.f), acy), p.dp(20.f), alpha(theme::accent, 0.18f));
-    p.text(glyph::bolt, Font::Icon,
-           D2D1::RectF(autoRow.left + p.dp(14.f), acy - p.dp(20.f), autoRow.left + p.dp(54.f), acy + p.dp(20.f)),
-           theme::accentBright, Align::Center, VAlign::Middle);
-    p.text(L"Автовыбор", Font::TitleMedium,
-           D2D1::RectF(autoRow.left + p.dp(64.f), autoRow.top + p.dp(10.f), autoRow.right - p.dp(40.f), acy + p.dp(1.f)),
-           theme::text, Align::Left, VAlign::Bottom);
-    p.text(L"Подключаться к серверу с наименьшим пингом", Font::BodyMedium,
-           D2D1::RectF(autoRow.left + p.dp(64.f), acy + p.dp(2.f), autoRow.right - p.dp(40.f), autoRow.bottom),
-           theme::textMuted, Align::Left, VAlign::Top);
-    if (autoSelected) {
-        p.text(glyph::check, Font::Icon,
-               D2D1::RectF(autoRow.right - p.dp(38.f), autoRow.top, autoRow.right - p.dp(14.f), autoRow.bottom),
-               theme::accentBright, Align::Center, VAlign::Middle);
+    D2D1_RECT_F field = D2D1::RectF(area.left, area.top + p.dp(62.f),
+                                    area.right - (c.editingAdd ? p.dp(58.f) : 0.f), area.top + p.dp(110.f));
+    if (c.editingAdd) {
+        w::field(c.ui, field, L"Ссылка на подписку или ключ", true, true, ActAddField);
+        w::circleButton(c.ui, D2D1::Point2F(area.right - p.dp(24.f), area.top + p.dp(86.f)), p.dp(22.f),
+                        glyph::check, ActAddSubmit, theme::text, theme::accent);
+    } else {
+        w::field(c.ui, field, c.serverSearch.empty() ? L"Поиск по названию, адресу или протоколу…" : c.serverSearch,
+                 c.serverSearch.empty(), false, ActServerSearch);
     }
-    y = autoRow.bottom + p.dp(8.f);
 
-    for (size_t s = 0; s < state.subscriptions.size(); s++) {
-        const Subscription& sub = state.subscriptions[s];
-        std::vector<size_t> indexes;
-        for (size_t i = 0; i < state.servers.size(); i++) {
-            if (state.servers[i].subscriptionId == sub.id) indexes.push_back(i);
+    D2D1_RECT_F list = D2D1::RectF(area.left, area.top + p.dp(122.f), area.right, area.bottom);
+    p.pushClip(list);
+    p.offset(0, -c.scroll);
+    c.ui.offsetY = -c.scroll;
+    float y = list.top;
+    const float rowHeight = p.dp(66.f);
+    if (c.serverSearch.empty()) {
+        D2D1_RECT_F row = D2D1::RectF(list.left, y, list.right - p.dp(10.f), y + rowHeight);
+        const bool selected = state.selectedId == kAutoServerId;
+        if (p.visible(row)) {
+            w::cardButton(c.ui, row, ActAutoSelect, selected);
+            const float middle = (row.top + row.bottom) / 2.f;
+            w::iconTile(c.ui, D2D1::RectF(row.left + p.dp(14.f), middle - p.dp(20.f),
+                                         row.left + p.dp(54.f), middle + p.dp(20.f)), glyph::bolt, theme::accentBright);
+            p.text(L"Автовыбор", Font::TitleMedium,
+                   D2D1::RectF(row.left + p.dp(64.f), row.top + p.dp(10.f), row.right - p.dp(40.f), middle + p.dp(1.f)),
+                   theme::text, Align::Left, VAlign::Bottom);
+            p.text(L"Сервер с наименьшим пингом", Font::BodyMedium,
+                   D2D1::RectF(row.left + p.dp(64.f), middle + p.dp(2.f), row.right - p.dp(40.f), row.bottom),
+                   theme::textMuted, Align::Left, VAlign::Top);
+            if (selected) p.text(glyph::check, Font::Icon,
+                   D2D1::RectF(row.right - p.dp(38.f), row.top, row.right - p.dp(14.f), row.bottom),
+                   theme::accentBright, Align::Center, VAlign::Middle);
         }
+        y = row.bottom + p.dp(8.f);
+    }
 
+    auto drawRows = [&](const std::vector<size_t>& indexes) {
+        const float step = rowHeight + p.dp(6.f);
+        // Начинаем сразу с видимой строки, в том числе в подписках на тысячи серверов.
+        const size_t first = static_cast<size_t>(std::max(0.f, (list.top + c.scroll - y) / step));
+        for (size_t rowIndex = first; rowIndex < indexes.size(); ++rowIndex) {
+            const size_t i = indexes[rowIndex];
+            const float rowTop = y + static_cast<float>(rowIndex) * step;
+            if (rowTop - c.scroll > list.bottom) break;
+            D2D1_RECT_F row = D2D1::RectF(list.left, rowTop, list.right - p.dp(10.f), rowTop + rowHeight);
+            auto ping = c.pings.find(state.servers[i].id);
+            drawRow(c, row, state.servers[i], static_cast<int>(i), state.servers[i].id == state.selectedId,
+                    ping == c.pings.end() ? 0 : ping->second);
+        }
+        y += static_cast<float>(indexes.size()) * step;
+    };
+    for (size_t s = 0; s < state.subscriptions.size(); ++s) {
+        const auto& sub = state.subscriptions[s];
+        const auto& indexes = groups_.at(sub.id);
+        if (!c.serverSearch.empty() && indexes.empty()) continue;
         std::wstring info = std::to_wstring(indexes.size()) + L" " + fmt::serversWord(indexes.size()) + L" · ";
-        info += c.refreshing.count(sub.id) > 0 ? L"обновляется" : fmt::ago(sub.updatedAt);
-        y = drawGroupHeader(c, list, y, text::wide(sub.name), info, (int)s);
-
+        info += c.refreshing.count(sub.id) ? L"обновляется" : fmt::ago(sub.updatedAt);
+        y = drawGroupHeader(c, list, y, text::wide(sub.name), info, static_cast<int>(s));
         if (sub.totalBytes > 0) {
-            float used = (float)(sub.uploadBytes + sub.downloadBytes);
-            float part = used / (float)sub.totalBytes;
-            if (part < 0.f) part = 0.f;
-            if (part > 1.f) part = 1.f;
+            const double used = static_cast<double>(sub.uploadBytes) + static_cast<double>(sub.downloadBytes);
+            const float part = static_cast<float>(std::clamp(used / static_cast<double>(sub.totalBytes), 0.0, 1.0));
             D2D1_RECT_F track = D2D1::RectF(list.left + p.dp(6.f), y, list.right - p.dp(16.f), y + p.dp(4.f));
             p.round(track, p.dp(2.f), theme::surfaceHigh);
-            p.round(D2D1::RectF(track.left, track.top, track.left + (track.right - track.left) * part, track.bottom),
-                    p.dp(2.f), part > 0.9f ? theme::danger : theme::accent);
-            std::wstring line = fmt::bytes(sub.uploadBytes + sub.downloadBytes) + L" из " + fmt::bytes(sub.totalBytes);
-            if (sub.expireAt > 0) line += L" · до " + fmt::date(sub.expireAt);
-            p.text(line, Font::BodyMedium,
+            if (part > 0) p.round(D2D1::RectF(track.left, track.top, track.left + (track.right - track.left) * part, track.bottom),
+                                  p.dp(2.f), part > 0.9f ? theme::danger : theme::accent);
+            const auto usedBytes = static_cast<long long>(std::min(used, static_cast<double>(LLONG_MAX / 2)));
+            std::wstring infoLine = fmt::bytes(usedBytes) + L" из " + fmt::bytes(sub.totalBytes);
+            if (sub.expireAt > 0) infoLine += L" · до " + fmt::date(sub.expireAt);
+            p.text(infoLine, Font::BodyMedium,
                    D2D1::RectF(track.left, track.bottom + p.dp(4.f), track.right, track.bottom + p.dp(22.f)),
                    theme::textSecond, Align::Left, VAlign::Middle);
             y = track.bottom + p.dp(26.f);
         }
-
-        for (size_t i : indexes) {
-            D2D1_RECT_F row = D2D1::RectF(list.left, y, list.right - p.dp(10.f), y + rowHeight);
-            // рисуем только видимое, иначе на большой подписке прокрутка дергается
-            if (row.bottom + dy >= list.top && row.top + dy <= list.bottom) {
-                auto it = c.pings.find(state.servers[i].id);
-                drawRow(c, row, state.servers[i], (int)i,
-                        state.servers[i].id == state.selectedId, it == c.pings.end() ? 0 : it->second);
-            }
-            y = row.bottom + p.dp(6.f);
-        }
+        drawRows(indexes);
         y += p.dp(6.f);
     }
-
-    std::vector<size_t> manual;
-    for (size_t i = 0; i < state.servers.size(); i++) {
-        if (state.servers[i].subscriptionId.empty()) manual.push_back(i);
-    }
-    if (!manual.empty()) {
+    if (!manual_.empty()) {
         y = drawGroupHeader(c, list, y, L"Добавлены вручную",
-                            std::to_wstring(manual.size()) + L" " + fmt::serversWord(manual.size()), -1);
-        for (size_t i : manual) {
-            D2D1_RECT_F row = D2D1::RectF(list.left, y, list.right - p.dp(10.f), y + rowHeight);
-            if (row.bottom + dy >= list.top && row.top + dy <= list.bottom) {
-                auto it = c.pings.find(state.servers[i].id);
-                drawRow(c, row, state.servers[i], (int)i,
-                        state.servers[i].id == state.selectedId, it == c.pings.end() ? 0 : it->second);
-            }
-            y = row.bottom + p.dp(6.f);
-        }
+                            std::to_wstring(manual_.size()) + L" " + fmt::serversWord(manual_.size()), -1);
+        drawRows(manual_);
     }
-
-    float contentHeight = y - list.top + p.dp(20.f);
+    if (!c.serverSearch.empty() && found_ == 0) {
+        p.text(L"Ничего не найдено. Попробуйте другое название или адрес.", Font::BodyLarge,
+               D2D1::RectF(list.left, y + p.dp(32.f), list.right, y + p.dp(80.f)),
+               theme::textMuted, Align::Center, VAlign::Middle);
+        y += p.dp(100.f);
+    }
+    const float contentHeight = y - list.top + p.dp(20.f);
     p.resetOffset();
     c.ui.offsetY = 0.f;
     p.popClip();
     w::scrollbar(c.ui, list, contentHeight, c.scroll);
     return contentHeight;
 }
-
 float ServersView::drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, const std::wstring& title,
                                    const std::wstring& info, int subIndex) {
     Painter& p = c.p;

@@ -15,14 +15,17 @@ enum Action {
     ActAutoSelect,
     ActServerCard,
     ActReconnect,
+    ActServerSearch,
+    ActAddOpen,
     ActModeBase = 40,    // +0..2 режимы приложений
-    ActBypassBanks,
+    ActBypassBanks = 44,
     ActDirectRu,
     ActDomainField,
     ActDomainAdd,
     ActAppSearch,
+    ActAppsRefresh,
     ActDnsBase = 60,     // +0..2
-    ActIpv6,
+    ActIpv6 = 64,
     ActAutoConnect,
     ActAutostart,
     ActLogRefresh,
@@ -30,10 +33,14 @@ enum Action {
     ActLogFolder,
     ActGithub,
 
-    ActServerBase = 1000,
-    ActServerDelete = 2000,
-    ActSubRefresh = 3000,
-    ActSubDelete = 4000,
-    ActAppBase = 5000,
-    ActDomainBase = 6000,
+    ActServerBase = 0x1000000,
+    ActServerDelete = 0x2000000,
+    ActSubRefresh = 0x3000000,
+    ActSubDelete = 0x4000000,
+    ActAppBase = 0x5000000,
+    ActDomainBase = 0x6000000,
 };
+
+static_assert(ActBypassBanks > ActModeBase + 2);
+static_assert(ActIpv6 > ActDnsBase + 2);
+static_assert(ActPaste > ActNavBase + 3);

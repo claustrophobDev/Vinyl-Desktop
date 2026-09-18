@@ -26,6 +26,7 @@ struct ViewContext {
     const std::vector<std::wstring>& logLines;
     const std::wstring& vpnError;
     const std::wstring& appSearch;
+    const std::wstring& serverSearch;
     const TrafficStats& stats;
 
     const Server* server;        // выбранный или лучший по пингу, бывает и пусто
@@ -40,12 +41,15 @@ struct ViewContext {
     float scroll;
     float angle;
     float glow;
+    float discHover;
+    bool appsLoading;
 };
 
 inline std::wstring statusText(VpnState vpn) {
     switch (vpn) {
     case VpnState::Stopped:  return L"Не подключено";
     case VpnState::Starting: return L"Подключение";
+    case VpnState::Stopping: return L"Отключение";
     case VpnState::Running:  return L"Подключено";
     case VpnState::Error:    return L"Не удалось подключиться";
     }
@@ -56,6 +60,7 @@ inline D2D1_COLOR_F statusColor(VpnState vpn) {
     switch (vpn) {
     case VpnState::Running:  return theme::success;
     case VpnState::Starting: return theme::warning;
+    case VpnState::Stopping: return theme::warning;
     case VpnState::Error:    return theme::danger;
     default:                 return theme::textMuted;
     }

@@ -1,24 +1,24 @@
 #pragma once
 #include <d2d1.h>
 
-// цвета один в один с мобильной версией
+// темная палитра Vinyl
 namespace theme {
 
 inline D2D1_COLOR_F rgb(UINT32 hex, float a = 1.0f) {
     return D2D1::ColorF(hex, a);
 }
 
-const D2D1_COLOR_F background   = D2D1::ColorF(0x07060B);
-const D2D1_COLOR_F surface      = D2D1::ColorF(0x110F18);
-const D2D1_COLOR_F surfaceHigh  = D2D1::ColorF(0x1A1724);
+const D2D1_COLOR_F background   = D2D1::ColorF(0x0B0B12);
+const D2D1_COLOR_F surface      = D2D1::ColorF(0x14131F);
+const D2D1_COLOR_F surfaceHigh  = D2D1::ColorF(0x201D2E);
 
 const D2D1_COLOR_F accent       = D2D1::ColorF(0x8B6CFF);
 const D2D1_COLOR_F accentBright = D2D1::ColorF(0xB9A6FF);
 const D2D1_COLOR_F accentDeep   = D2D1::ColorF(0x5B3DF5);
 
 const D2D1_COLOR_F text         = D2D1::ColorF(0xF4F2FA);
-const D2D1_COLOR_F textSecond   = D2D1::ColorF(0xA6A2B8);
-const D2D1_COLOR_F textMuted    = D2D1::ColorF(0x6D6982);
+const D2D1_COLOR_F textSecond   = D2D1::ColorF(0xB5B0C7);
+const D2D1_COLOR_F textMuted    = D2D1::ColorF(0x918BA6);
 
 const D2D1_COLOR_F success      = D2D1::ColorF(0x3DDC97);
 const D2D1_COLOR_F warning      = D2D1::ColorF(0xFFB547);

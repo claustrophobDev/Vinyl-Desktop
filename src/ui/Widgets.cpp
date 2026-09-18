@@ -5,16 +5,24 @@
 #include "ui/FlagPainter.h"
 #include "ui/Theme.h"
 
+#include <algorithm>
+
 void Ui::zone(D2D1_RECT_F r, int id) {
     if (id < 0) return;
     D2D1_RECT_F shifted = D2D1::RectF(r.left, r.top + offsetY, r.right, r.bottom + offsetY);
+    if (p) {
+        D2D1_RECT_F clip = p->clipBounds();
+        shifted = D2D1::RectF(std::max(shifted.left, clip.left), std::max(shifted.top, clip.top),
+                              std::min(shifted.right, clip.right), std::min(shifted.bottom, clip.bottom));
+    }
+    if (shifted.right <= shifted.left || shifted.bottom <= shifted.top) return;
     zones.push_back({ shifted, id });
 }
 
 int Ui::hitTest(float x, float y) const {
     for (size_t i = zones.size(); i > 0; i--) {
         const Zone& z = zones[i - 1];
-        if (x >= z.rect.left && x <= z.rect.right && y >= z.rect.top && y <= z.rect.bottom) {
+        if (x >= z.rect.left && x < z.rect.right && y >= z.rect.top && y < z.rect.bottom) {
             return z.id;
         }
     }
@@ -44,6 +52,7 @@ void cardButton(Ui& ui, D2D1_RECT_F r, int id, bool selected) {
 
     D2D1_COLOR_F fill = selected ? theme::accentSoft() : theme::surface;
     if (ui.isHot(id) && !selected) fill = theme::surfaceHigh;
+    if (ui.isPressed(id)) fill = alpha(theme::accent, 0.20f);
     D2D1_COLOR_F border = selected ? alpha(theme::accent, 0.45f) : theme::stroke();
 
     p.round(r, radius, fill);
@@ -70,6 +79,7 @@ void sectionLabel(Ui& ui, D2D1_RECT_F r, const std::wstring& text) {
     Painter& p = *ui.p;
     // заглавными и вразрядку, как на телефоне
     std::wstring spaced;
+    spaced.reserve(text.size() * 2);
     for (size_t i = 0; i < text.size(); i++) {
         spaced += text[i];
         if (i + 1 < text.size()) spaced += L' ';
@@ -84,7 +94,7 @@ bool circleButton(Ui& ui, D2D1_POINT_2F center, float radius, const wchar_t* ico
     Painter& p = *ui.p;
     bool hot = ui.isHot(id);
 
-    p.circle(center, radius, hot ? theme::surfaceHigh : background);
+    p.circle(center, radius, ui.isPressed(id) ? alpha(tint, 0.20f) : hot ? theme::surfaceHigh : background);
     p.ring(center, radius - 0.5f, hot ? theme::strokeStrong() : theme::stroke());
     p.text(icon, Font::Icon,
            D2D1::RectF(center.x - radius, center.y - radius, center.x + radius, center.y + radius),
@@ -103,9 +113,10 @@ void buttonContent(Painter& p, D2D1_RECT_F r, const std::wstring& text, const wc
         return;
     }
     // иконка и текст вместе по центру
-    float textWidth = p.measure(text, Font::LabelLarge, r.right - r.left).width;
     float iconWidth = p.dp(20.f);
     float gap = p.dp(10.f);
+    float available = std::max(0.f, r.right - r.left - iconWidth - gap - p.dp(24.f));
+    float textWidth = std::min(available, p.measure(text, Font::LabelLarge, available).width);
     float total = textWidth + iconWidth + gap;
     float left = (r.left + r.right) / 2.f - total / 2.f;
 
@@ -134,6 +145,7 @@ void primaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_
         to = theme::accentDeep;
     }
     p.roundGradient(r, radius, from, to);
+    p.roundBorder(r, radius, alpha(D2D1::ColorF(D2D1::ColorF::White), hot ? 0.18f : 0.10f));
     buttonContent(p, r, text, icon, D2D1::ColorF(D2D1::ColorF::White));
     ui.zone(r, id);
 }
@@ -143,7 +155,8 @@ void secondaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wcha
     float radius = p.dp(kButtonRadius);
     bool hot = ui.isHot(id);
 
-    p.round(r, radius, hot ? alpha(theme::accent, 0.16f) : theme::surfaceHigh);
+    p.round(r, radius, ui.isPressed(id) ? alpha(theme::accent, 0.24f)
+                                      : hot ? alpha(theme::accent, 0.16f) : theme::surfaceHigh);
     p.roundBorder(r, radius, hot ? alpha(theme::accent, 0.35f) : theme::stroke());
     buttonContent(p, r, text, icon, theme::text);
     ui.zone(r, id);
@@ -330,12 +343,13 @@ void field(Ui& ui, D2D1_RECT_F r, const std::wstring& placeholder, bool empty, b
 void scrollbar(Ui& ui, D2D1_RECT_F area, float contentHeight, float scroll) {
     Painter& p = *ui.p;
     float viewHeight = area.bottom - area.top;
-    if (contentHeight <= viewHeight + 1.f) return;
+    if (viewHeight <= 0.f || contentHeight <= viewHeight + 1.f) return;
 
     float trackWidth = p.dp(4.f);
     float x = area.right - trackWidth - p.dp(2.f);
     float thumbHeight = viewHeight * (viewHeight / contentHeight);
     if (thumbHeight < p.dp(40.f)) thumbHeight = p.dp(40.f);
+    thumbHeight = std::min(thumbHeight, viewHeight);
 
     float maxScroll = contentHeight - viewHeight;
     float part = maxScroll > 0 ? (scroll / maxScroll) : 0.f;

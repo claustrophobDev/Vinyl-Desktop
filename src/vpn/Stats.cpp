@@ -1,7 +1,6 @@
 #include "vpn/Stats.h"
 
-#include <windows.h>
-
+#include <algorithm>
 #include <chrono>
 #include <string>
 
@@ -33,12 +32,19 @@ void TrafficStats::start() {
     stop();
     reset();
     startedAt_.store(nowSeconds());
-    running_.store(true);
-    worker_ = std::thread(&TrafficStats::loop, this);
+    stopping_.store(false);
+    try {
+        worker_ = std::thread(&TrafficStats::loop, this);
+    } catch (...) {
+        stopping_.store(true);
+        startedAt_.store(0);
+        throw;
+    }
 }
 
 void TrafficStats::stop() {
-    running_.store(false);
+    stopping_.store(true);
+    wake_.notify_all();
     if (worker_.joinable()) worker_.join();
     startedAt_.store(0);
 }
@@ -53,33 +59,45 @@ void TrafficStats::loop() {
     std::string url = "http://127.0.0.1:" + std::to_string(SingBoxConfig::kClashApiPort) + "/connections";
     long long lastDown = -1;
     long long lastUp = -1;
+    auto lastSample = std::chrono::steady_clock::now();
 
-    while (running_.load()) {
-        http::Response response = http::get(url);
-        if (response.ok) {
-            try {
+    while (!stopping_.load()) {
+        auto nextPoll = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        bool received = false;
+        try {
+            http::Response response = http::get(url, &stopping_, 1000);
+            if (stopping_.load()) break;
+            if (response.ok) {
                 Json json = Json::parse(response.body);
-                long long down = json.value("downloadTotal", 0ll);
-                long long up = json.value("uploadTotal", 0ll);
+                long long down = std::max(0ll, json.at("downloadTotal").get<long long>());
+                long long up = std::max(0ll, json.at("uploadTotal").get<long long>());
+                auto sampledAt = std::chrono::steady_clock::now();
 
                 if (lastDown >= 0) {
                     long long deltaDown = down - lastDown;
                     long long deltaUp = up - lastUp;
-                    downSpeed_.store(deltaDown > 0 ? deltaDown : 0);
-                    upSpeed_.store(deltaUp > 0 ? deltaUp : 0);
+                    double seconds = std::chrono::duration<double>(sampledAt - lastSample).count();
+                    // запрос тоже занимает время: разность счетчиков сама по себе не скорость
+                    downSpeed_.store(static_cast<long long>(std::max(0ll, deltaDown) / std::max(1.0, seconds)));
+                    upSpeed_.store(static_cast<long long>(std::max(0ll, deltaUp) / std::max(1.0, seconds)));
                 }
                 lastDown = down;
                 lastUp = up;
+                lastSample = sampledAt;
                 downTotal_.store(down);
                 upTotal_.store(up);
-            } catch (const std::exception&) {
-                // ядро могло еще не поднять свой api, просто ждем следующий круг
+                received = true;
             }
+        } catch (const std::exception&) {
+            // ядро могло еще не поднять свой api, просто ждем следующий круг
+        }
+        if (!received) {
+            downSpeed_.store(0);
+            upSpeed_.store(0);
         }
 
-        for (int i = 0; i < 10 && running_.load(); i++) {
-            Sleep(100);
-        }
+        std::unique_lock<std::mutex> lock(waitMutex_);
+        wake_.wait_until(lock, nextPoll, [this] { return stopping_.load(); });
     }
     downSpeed_.store(0);
     upSpeed_.store(0);

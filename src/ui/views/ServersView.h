@@ -6,8 +6,15 @@
 class ServersView {
 public:
     float draw(ViewContext& c, D2D1_RECT_F area);
+    void invalidate() { dirty_ = true; }
 
 private:
+    void prepare(const ViewContext& c);
+    bool dirty_ = true;
+    std::wstring search_;
+    std::map<std::string, std::vector<size_t>> groups_;
+    std::vector<size_t> manual_;
+    size_t found_ = 0;
     void drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, int index, bool selected, int ping);
     void drawEmpty(ViewContext& c, D2D1_RECT_F area);
     float drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, const std::wstring& title,

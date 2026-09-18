@@ -10,8 +10,8 @@ outputs/
 dist/
 
 # то что кладется рядом при запуске
-data/
-core/
+/data/
+/core/
 
 *.exe
 *.obj

@@ -3,6 +3,8 @@
 #include "core/Text.h"
 #include "ui/Format.h"
 
+#include <algorithm>
+
 using w::alpha;
 
 namespace {
@@ -134,7 +136,16 @@ float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float w
     w::sectionLabel(c.ui, D2D1::RectF(list.left + p.dp(6.f), y, list.right, y + p.dp(22.f)), L"Свои сайты напрямую");
     y += p.dp(28.f);
 
-    int rows = (int)((domains.size() + 2) / 3);
+    std::vector<float> chipWidths;
+    float lineWidth = 0.f;
+    int rows = domains.empty() ? 0 : 1;
+    const float availableWidth = width - p.dp(32.f);
+    for (const auto& domain : domains) {
+        float chipWidth = std::min(availableWidth, p.measure(text::wide(domain), Font::BodyMedium, width).width + p.dp(44.f));
+        if (lineWidth > 0.f && lineWidth + chipWidth > availableWidth) { rows++; lineWidth = 0.f; }
+        chipWidths.push_back(chipWidth);
+        lineWidth += chipWidth + p.dp(8.f);
+    }
     float height = p.dp(92.f) + (domains.empty() ? p.dp(24.f) : rows * p.dp(36.f));
     D2D1_RECT_F box = D2D1::RectF(list.left, y, list.left + width, y + height);
     w::card(c.ui, box);
@@ -157,8 +168,8 @@ float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float w
     float chipY = input.bottom + p.dp(18.f);
     for (size_t i = 0; i < domains.size(); i++) {
         std::wstring name = text::wide(domains[i]);
-        float chipW = p.measure(name, Font::BodyMedium, width).width + p.dp(44.f);
-        if (chipX + chipW > box.right - p.dp(16.f)) {
+        float chipW = chipWidths[i];
+        if (chipX > box.left + p.dp(16.f) && chipX + chipW > box.right - p.dp(16.f)) {
             chipX = box.left + p.dp(16.f);
             chipY += p.dp(36.f);
         }
@@ -188,10 +199,19 @@ float RoutesView::drawApps(ViewContext& c, D2D1_RECT_F list, float y, float widt
                     title + L" · " + std::to_wstring(routing.apps.size()));
     y += p.dp(28.f);
 
+    D2D1_RECT_F searchBox = D2D1::RectF(list.left, y, list.left + width - p.dp(58.f), y + p.dp(48.f));
+    w::field(c.ui, searchBox, c.appSearch.empty() ? L"Найти программу…" : c.appSearch,
+             c.appSearch.empty(), false, ActAppSearch);
+    w::circleButton(c.ui, D2D1::Point2F(list.left + width - p.dp(24.f), y + p.dp(24.f)), p.dp(22.f),
+                    glyph::refresh, ActAppsRefresh, c.appsLoading ? theme::accentBright : theme::textSecond, theme::surface);
+    y += p.dp(60.f);
+
     std::string search = text::lower(text::narrow(c.appSearch));
+    size_t found = 0;
     for (size_t i = 0; i < c.apps.size(); i++) {
         const processes::Item& app = c.apps[i];
         if (!search.empty() && app.exe.find(search) == std::string::npos) continue;
+        found++;
 
         D2D1_RECT_F row = D2D1::RectF(list.left, y, list.left + width, y + p.dp(52.f));
         if (row.bottom + dy < list.top || row.top + dy > list.bottom) {
@@ -225,6 +245,12 @@ float RoutesView::drawApps(ViewContext& c, D2D1_RECT_F list, float y, float widt
         w::checkCircle(c.ui, D2D1::Point2F(row.right - p.dp(26.f), cy), checked);
         c.ui.zone(row, id);
         y = row.bottom + p.dp(2.f);
+    }
+    if (found == 0) {
+        p.text(c.appsLoading ? L"Загружаем список программ…" : L"Программы не найдены. Откройте нужную и обновите список.",
+               Font::BodyMedium, D2D1::RectF(list.left + p.dp(12.f), y, list.left + width, y + p.dp(52.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
+        y += p.dp(52.f);
     }
     return y;
 }

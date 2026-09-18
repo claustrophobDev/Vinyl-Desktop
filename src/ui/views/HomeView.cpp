@@ -4,101 +4,99 @@
 #include "ui/Format.h"
 #include "ui/Theme.h"
 
+#include <algorithm>
+
 using w::alpha;
 
 float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
     Painter& p = c.p;
+    const bool active = c.vpn == VpnState::Running;
+    const bool busy = c.vpn == VpnState::Starting || c.vpn == VpnState::Stopping;
+    const bool error = c.vpn == VpnState::Error;
+    const auto color = statusColor(c.vpn);
 
     w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right, area.top + p.dp(52.f)),
-                    L"Главная", L"");
+                    L"Главная", L"Ваше подключение под контролем");
 
-    float top = area.top + p.dp(62.f);
-    float bottom = area.bottom;
+    const float gap = p.dp(12.f);
+    D2D1_RECT_F serverCard = D2D1::RectF(area.left, area.bottom - p.dp(86.f), area.right, area.bottom);
+    const float tilesTop = serverCard.top - gap - p.dp(90.f);
+    const float tileWidth = (area.right - area.left - gap) / 2.f;
+    drawTile(c, D2D1::RectF(area.left, tilesTop, area.left + tileWidth, tilesTop + p.dp(90.f)),
+             glyph::download, L"Загрузка", active ? fmt::speed(c.stats.downSpeed()) : L"—",
+             active ? fmt::bytes(c.stats.downTotal()) : L"", theme::success);
+    drawTile(c, D2D1::RectF(area.right - tileWidth, tilesTop, area.right, tilesTop + p.dp(90.f)),
+             glyph::upload, L"Отдача", active ? fmt::speed(c.stats.upSpeed()) : L"—",
+             active ? fmt::bytes(c.stats.upTotal()) : L"", theme::accentBright);
 
-    float cardHeight = p.dp(76.f);
-    D2D1_RECT_F serverCard = D2D1::RectF(area.left, bottom - cardHeight, area.right, bottom);
-
-    float tilesHeight = p.dp(76.f);
-    float tilesTop = serverCard.top - p.dp(12.f) - tilesHeight;
-    float gap = p.dp(12.f);
-    float tileWidth = (area.right - area.left - gap) / 2.f;
-
-    bool active = c.vpn == VpnState::Running;
-    drawTile(c, D2D1::RectF(area.left, tilesTop, area.left + tileWidth, tilesTop + tilesHeight),
-             glyph::download, L"Загрузка",
-             active ? fmt::speed(c.stats.downSpeed()) : L"—",
-             active ? fmt::bytes(c.stats.downTotal()) : L"",
-             theme::success);
-    drawTile(c, D2D1::RectF(area.right - tileWidth, tilesTop, area.right, tilesTop + tilesHeight),
-             glyph::upload, L"Отдача",
-             active ? fmt::speed(c.stats.upSpeed()) : L"—",
-             active ? fmt::bytes(c.stats.upTotal()) : L"",
-             theme::accentBright);
-
-    float discBottom = tilesTop - p.dp(16.f);
+    float heroBottom = tilesTop - p.dp(16.f);
     if (c.needReconnect && active) {
-        float bannerHeight = p.dp(48.f);
-        D2D1_RECT_F banner = D2D1::RectF(area.left, discBottom - bannerHeight, area.right, discBottom);
-        p.round(banner, p.dp(16.f), theme::accentSoft());
-        p.roundBorder(banner, p.dp(16.f), alpha(theme::accent, 0.3f));
-        p.text(glyph::refresh, Font::Icon,
-               D2D1::RectF(banner.left + p.dp(16.f), banner.top, banner.left + p.dp(44.f), banner.bottom),
-               theme::accentBright, Align::Left, VAlign::Middle);
-        p.text(L"Настройки изменились, нужно переподключиться", Font::BodyMedium,
-               D2D1::RectF(banner.left + p.dp(48.f), banner.top, banner.right - p.dp(110.f), banner.bottom),
+        D2D1_RECT_F banner = D2D1::RectF(area.left, heroBottom - p.dp(48.f), area.right, heroBottom);
+        p.round(banner, p.dp(14.f), theme::accentSoft());
+        p.roundBorder(banner, p.dp(14.f), alpha(theme::accent, 0.25f));
+        p.text(L"Настройки изменились", Font::BodyLarge,
+               D2D1::RectF(banner.left + p.dp(18.f), banner.top, banner.right - p.dp(150.f), banner.bottom),
                theme::text, Align::Left, VAlign::Middle);
-        p.text(L"Применить", Font::LabelLarge,
-               D2D1::RectF(banner.right - p.dp(110.f), banner.top, banner.right - p.dp(16.f), banner.bottom),
+        p.text(L"Переподключить", Font::LabelLarge,
+               D2D1::RectF(banner.right - p.dp(150.f), banner.top, banner.right - p.dp(18.f), banner.bottom),
                theme::accentBright, Align::Right, VAlign::Middle);
         c.ui.zone(banner, ActReconnect);
-        discBottom = banner.top - p.dp(12.f);
+        heroBottom = banner.top - gap;
     }
 
-    float available = discBottom - top;
-    float radius = available / 2.f - p.dp(38.f);
-    float maxRadius = (area.right - area.left) * 0.30f;
-    if (radius > maxRadius) radius = maxRadius;
+    D2D1_RECT_F hero = D2D1::RectF(area.left, area.top + p.dp(62.f), area.right, heroBottom);
+    w::card(c.ui, hero);
+    p.pushClip(hero);
+    const float width = hero.right - hero.left;
+    const float height = hero.bottom - hero.top;
+    const float radius = std::min(p.dp(166.f), std::min(width * 0.225f, (height - p.dp(48.f)) * 0.5f));
+    D2D1_POINT_2F center = D2D1::Point2F(hero.left + width * 0.265f, (hero.top + hero.bottom) * 0.5f);
+    drawDisc(c, center, radius);
+    if (!busy) c.ui.zone(D2D1::RectF(center.x - radius, center.y - radius, center.x + radius, center.y + radius),
+                         c.server ? ActConnect : ActServerCard);
 
-    if (radius > p.dp(40.f)) {
-        D2D1_POINT_2F center = D2D1::Point2F((area.left + area.right) / 2.f, top + p.dp(30.f) + radius);
-        D2D1_COLOR_F color = statusColor(c.vpn);
-        std::wstring label = statusText(c.vpn);
+    const float left = hero.left + width * 0.54f;
+    const float right = hero.right - p.dp(26.f);
+    const float top = hero.top + std::max(p.dp(20.f), (height - p.dp(230.f)) / 2.f);
+    const std::wstring status = statusText(c.vpn);
+    p.circle(D2D1::Point2F(left + p.dp(4.f), top + p.dp(10.f)), p.dp(4.f), color);
+    p.text(status, Font::LabelMedium,
+           D2D1::RectF(left + p.dp(18.f), top, right, top + p.dp(22.f)), color, Align::Left, VAlign::Middle);
 
-        float pillWidth = p.measure(label, Font::LabelLarge, area.right - area.left).width + p.dp(44.f);
-        float pillHeight = p.dp(32.f);
-        D2D1_RECT_F pill = D2D1::RectF(center.x - pillWidth / 2, top, center.x + pillWidth / 2, top + pillHeight);
-        p.round(pill, pillHeight / 2, alpha(color, 0.10f));
-        p.circle(D2D1::Point2F(pill.left + p.dp(16.f), (pill.top + pill.bottom) / 2), p.dp(4.f), color);
-        p.text(label, Font::LabelLarge,
-               D2D1::RectF(pill.left + p.dp(26.f), pill.top, pill.right, pill.bottom),
-               color, Align::Center, VAlign::Middle);
-
-        drawDisc(c, center, radius);
-
-        D2D1_RECT_F under = D2D1::RectF(area.left, center.y + radius + p.dp(10.f),
-                                        area.right, center.y + radius + p.dp(62.f));
-        if (c.vpn == VpnState::Running) {
-            p.text(fmt::duration(c.stats.uptime()), Font::Display, under, theme::text, Align::Center, VAlign::Middle);
-        } else if (c.vpn == VpnState::Error && !c.vpnError.empty()) {
-            p.text(c.vpnError, Font::BodyMedium, under, theme::danger, Align::Center, VAlign::Middle);
-        } else {
-            p.text(L"Нажмите на пластинку", Font::BodyLarge, under, theme::textMuted, Align::Center, VAlign::Middle);
-        }
-
-        c.ui.zone(D2D1::RectF(center.x - radius, center.y - radius, center.x + radius, center.y + radius),
-                  ActConnect);
+    std::wstring title = active ? L"Вы в сети" : busy ? L"Ещё мгновение" : error ? L"Попробуем снова" :
+                         c.server ? L"Готов к работе" : L"Начнём с сервера";
+    p.text(title, Font::Headline, D2D1::RectF(left, top + p.dp(36.f), right, top + p.dp(76.f)),
+           theme::text, Align::Left, VAlign::Middle);
+    if (active) {
+        p.text(fmt::duration(c.stats.uptime()), Font::Display,
+               D2D1::RectF(left, top + p.dp(80.f), right, top + p.dp(140.f)),
+               theme::text, Align::Left, VAlign::Middle);
+    } else {
+        std::wstring hint = busy ? L"Настраиваем соединение" : error ? c.vpnError :
+                            c.server ? L"Подключитесь одним нажатием" : L"Добавьте подписку или ключ доступа";
+        p.text(hint, Font::BodyMedium, D2D1::RectF(left, top + p.dp(84.f), right, top + p.dp(112.f)),
+               error ? theme::danger : theme::textSecond, Align::Left, VAlign::Middle);
+        p.text(c.server ? text::wide(c.server->name) : L"Все серверы будут в одном месте", Font::BodyMedium,
+               D2D1::RectF(left, top + p.dp(113.f), right, top + p.dp(141.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
     }
+    D2D1_RECT_F button = D2D1::RectF(left, top + p.dp(158.f), right, top + p.dp(212.f));
+    w::primaryButton(c.ui, button, busy ? L"Подождите…" : active ? L"Отключить" :
+                     c.server ? L"Подключиться" : L"Добавить сервер", c.server ? glyph::power : glyph::add,
+                     c.server ? ActConnect : ActServerCard, !busy);
+    p.popClip();
 
     drawServerCard(c, serverCard);
     return 0.f;
 }
-
 void HomeView::drawDisc(ViewContext& c, D2D1_POINT_2F center, float radius) {
     Painter& p = c.p;
     bool error = c.vpn == VpnState::Error;
     float g = c.glow;
+    radius *= 1.f + c.discHover * 0.018f - (c.ui.isPressed(ActConnect) ? 0.012f : 0.f);
 
-    p.glow(center, radius * 1.5f, error ? theme::danger : theme::accent, error ? 0.35f : g);
+    p.glow(center, radius * 1.5f, error ? theme::danger : theme::accent,
+           error ? 0.28f : 0.12f + g * 0.5f + c.discHover * 0.10f);
     p.circleGradient(center, radius, D2D1::ColorF(0x1C1A26), D2D1::ColorF(0x050409));
 
     float grooveR = radius * 0.44f;

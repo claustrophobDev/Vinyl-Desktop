@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 // раз в секунду спрашивает у ядра сколько прокачано и считает скорость
@@ -24,7 +26,9 @@ private:
     void loop();
 
     std::thread worker_;
-    std::atomic<bool> running_{ false };
+    std::atomic<bool> stopping_{ true };
+    std::mutex waitMutex_;
+    std::condition_variable wake_;
     std::atomic<long long> downSpeed_{ 0 };
     std::atomic<long long> upSpeed_{ 0 };
     std::atomic<long long> downTotal_{ 0 };

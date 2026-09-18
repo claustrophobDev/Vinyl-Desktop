@@ -24,6 +24,7 @@ bool writeConfig(const std::string& config, std::string& error) {
         return false;
     }
     out << config;
+    out.close();
     if (!out) {
         error = "Конфиг записался не полностью";
         return false;
@@ -52,9 +53,9 @@ void VpnCore::setState(VpnState state, const std::string& message) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         message_ = message;
+        state_.store(state);
         callback = callback_;
     }
-    state_.store(state);
     if (callback) callback(state, message);
 }
 
@@ -83,6 +84,7 @@ bool VpnCore::start(const Server& server, const Routing& routing, const Settings
 bool VpnCore::startWithConfig(const std::string& config) {
     stop();
     stopping_.store(false);
+    gracefulStop_.store(false);
     setState(VpnState::Starting, "");
 
     std::string error;
@@ -108,10 +110,12 @@ bool VpnCore::startWithConfig(const std::string& config) {
 
     // ядро в job, чтобы при падении окна туннель не остался висеть в системе
     job_ = CreateJobObjectW(nullptr, nullptr);
-    if (job_) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job_ || !SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        closeProcess();
+        setState(VpnState::Error, "Не удалось подготовить безопасный запуск ядра");
+        return false;
     }
 
     std::wstring commandLine = L"\"" + exe + L"\" run -c \"" + paths::configFile() + L"\" -D \"" + paths::dataDir() + L"\"";
@@ -142,13 +146,20 @@ bool VpnCore::startWithConfig(const std::string& config) {
         return false;
     }
 
-    if (job_) AssignProcessToJobObject(job_, pi.hProcess);
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
     process_ = pi.hProcess;
+    if (!AssignProcessToJobObject(job_, process_) || ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        DWORD code = GetLastError();
+        TerminateProcess(process_, code);
+        CloseHandle(pi.hThread);
+        closeProcess();
+        setState(VpnState::Error, "Не удалось запустить ядро, ошибка " + std::to_string(code));
+        return false;
+    }
+    CloseHandle(pi.hThread);
 
     // если конфиг кривой, ядро умирает почти сразу, так что немного подождем
-    if (WaitForSingleObject(process_, 700) == WAIT_OBJECT_0) {
+    DWORD ready = WaitForSingleObject(process_, 700);
+    if (ready != WAIT_TIMEOUT) {
         DWORD code = 1;
         GetExitCodeProcess(process_, &code);
         closeProcess();
@@ -160,13 +171,25 @@ bool VpnCore::startWithConfig(const std::string& config) {
     applog::line("ядро поднялось");
     setState(VpnState::Running, "");
 
-    watcher_ = std::thread(&VpnCore::watch, this);
+    try {
+        watcher_ = std::thread(&VpnCore::watch, this);
+    } catch (const std::exception&) {
+        stop();
+        setState(VpnState::Error, "Не удалось запустить наблюдение за ядром");
+        return false;
+    }
     return true;
 }
 
 void VpnCore::watch() {
     if (!process_) return;
-    WaitForSingleObject(process_, INFINITE);
+    // stop() должен завершаться даже если Windows не смогла прибить процесс.
+    // Дескриптор остается открыт до join(), поэтому ожидание не гоняется с closeProcess().
+    while (!stopping_.load()) {
+        DWORD result = WaitForSingleObject(process_, 100);
+        if (result == WAIT_OBJECT_0) break;
+        if (result != WAIT_TIMEOUT) return;
+    }
     if (stopping_.load()) return;
 
     // сюда попадаем только если ядро отвалилось само
@@ -201,14 +224,15 @@ void VpnCore::releaseConsole() {
 void VpnCore::stop() {
     stopping_.store(true);
 
-    if (process_) {
+    if (process_ && WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
+        setState(VpnState::Stopping, "");
         // сначала по-хорошему, иначе в системе остается мертвый адаптер
         bool asked = askToStop();
         if (asked && WaitForSingleObject(process_, 5000) == WAIT_OBJECT_0) {
-            gracefulStop_ = true;
+            gracefulStop_.store(true);
             applog::line("ядро закрылось само");
         } else {
-            gracefulStop_ = false;
+            gracefulStop_.store(false);
             applog::line(asked ? "ядро не закрылось за 5 секунд, прибиваем" : "ядро прибиваем сразу");
             TerminateProcess(process_, 0);
             WaitForSingleObject(process_, 3000);

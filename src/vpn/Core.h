@@ -10,7 +10,7 @@
 
 #include "data/Models.h"
 
-enum class VpnState { Stopped, Starting, Running, Error };
+enum class VpnState { Stopped, Starting, Running, Stopping, Error };
 
 // запускает рядом лежащий sing-box.exe и следит чтобы он не убежал
 // само ядро в отдельном процессе: если оно упадет, окно останется живым
@@ -33,7 +33,7 @@ public:
     VpnState state() const { return state_.load(); }
     std::string message() const;
     // закрылось ли ядро само в прошлый раз, или пришлось прибивать
-    bool stoppedGracefully() const { return gracefulStop_; }
+    bool stoppedGracefully() const { return gracefulStop_.load(); }
 
 private:
     void setState(VpnState state, const std::string& message);
@@ -54,5 +54,5 @@ private:
     HANDLE logFile_ = nullptr;
     std::thread watcher_;
     std::atomic<bool> stopping_{ false };
-    bool gracefulStop_ = false;
+    std::atomic<bool> gracefulStop_{ false };
 };
