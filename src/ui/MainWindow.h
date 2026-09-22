@@ -19,7 +19,7 @@
 #include "ui/views/RoutesView.h"
 #include "ui/views/ServersView.h"
 #include "ui/views/SettingsView.h"
-#include "vpn/Core.h"
+#include "vpn/Tunnel.h"
 #include "vpn/Stats.h"
 
 enum class Tab { Home = 0, Servers = 1, Routes = 2, Connections = 3, Settings = 4 };
@@ -112,7 +112,7 @@ private:
     Painter painter_;
     Ui ui_;
     AppModel model_;
-    VpnCore core_;
+    Tunnel tunnel_;
     TrafficStats stats_;
 
     HomeView homeView_;

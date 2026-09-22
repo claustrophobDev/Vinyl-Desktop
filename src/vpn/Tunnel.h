@@ -16,13 +16,13 @@ enum class VpnState { Stopped, Starting, Running, Stopping, Error };
 
 // запускает рядом лежащий sing-box.exe и следит чтобы он не убежал
 // само ядро в отдельном процессе: если оно упадет, окно останется живым
-class VpnCore {
+class Tunnel {
 public:
-    VpnCore() = default;
-    ~VpnCore();
+    Tunnel() = default;
+    ~Tunnel();
 
-    VpnCore(const VpnCore&) = delete;
-    VpnCore& operator=(const VpnCore&) = delete;
+    Tunnel(const Tunnel&) = delete;
+    Tunnel& operator=(const Tunnel&) = delete;
 
     // зовется из чужого потока, в ui надо перекидывать сообщением
     void onState(std::function<void(VpnState, const std::string&)> callback);
@@ -43,6 +43,11 @@ public:
     void stop();
 
     VpnState state() const { return state_.load(); }
+
+    // В режиме системного прокси адрес прописывает само ядро и само же убирает при
+    // остановке. Но если его прибили силой, адрес остается и человек сидит без интернета,
+    // поэтому при запуске программы подчищаем за собой.
+    static void clearStaleSystemProxy();
     // порт локального api выбирается при запуске, статистика читает его отсюда
     int apiPort() const { return apiPort_.load(); }
     std::string message() const;

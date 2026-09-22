@@ -23,32 +23,28 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # вся логика без окон, чтобы ее можно было прогнать отдельной консольной утилитой
 add_library(vinyl_core STATIC
+    src/core/Flags.cpp
+    src/core/LinkParser.cpp
+    src/core/ProxyUri.cpp
+    src/core/SingBoxConfig.cpp
+    src/core/Text.cpp
+    src/core/XrayJson.cpp
+    src/data/Models.cpp
+    src/data/Storage.cpp
+    src/net/Host.cpp
+    src/net/Http.cpp
+    src/net/Ping.cpp
+    src/net/Update.cpp
+    src/net/Whoami.cpp
+    src/vpn/Stats.cpp
+    src/vpn/Tunnel.cpp
     src/app/AppModel.cpp
     src/app/Autostart.cpp
     src/app/Elevation.cpp
-    src/app/SystemProxy.cpp
     src/app/Install.cpp
     src/app/Log.cpp
     src/app/Paths.cpp
     src/app/Processes.cpp
-    src/net/Http.cpp
-    src/net/Ipv6.cpp
-    src/net/Ping.cpp
-    src/net/Ports.cpp
-    src/net/Update.cpp
-    src/net/Whoami.cpp
-    src/vpn/Stats.cpp
-    src/core/Clock.cpp
-    src/core/Text.cpp
-    src/core/Flags.cpp
-    src/core/ProxyUri.cpp
-    src/core/LinkParser.cpp
-    src/core/SingBoxConfig.cpp
-    src/core/XrayJson.cpp
-    src/data/Models.cpp
-    src/data/Storage.cpp
-    src/ui/Format.cpp
-    src/vpn/Core.cpp
 )
 
 target_include_directories(vinyl_core PUBLIC
@@ -74,6 +70,7 @@ configure_file(res/app.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/app.manifest @ONL
 add_executable(vinyl WIN32
     src/main.cpp
     src/ui/FlagPainter.cpp
+    src/ui/Format.cpp
     src/ui/MainWindow.cpp
     src/ui/Painter.cpp
     src/ui/Widgets.cpp
@@ -118,7 +115,7 @@ add_test(NAME layers COMMAND powershell -ExecutionPolicy Bypass -File
 
 # тесты на логику: ctest или просто запустить exe
 enable_testing()
-add_executable(vinyl_tests tests/UnitTests.cpp)
+add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp)
 target_link_libraries(vinyl_tests PRIVATE vinyl_core)
 add_test(NAME logic COMMAND vinyl_tests)
 
@@ -138,7 +135,7 @@ set_target_properties(vinyl_runtime_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$
 add_test(NAME runtime COMMAND vinyl_runtime_tests)
 set_tests_properties(runtime PROPERTIES TIMEOUT 20)
 
-add_executable(vinyl_render_tests tests/RenderTests.cpp src/ui/Painter.cpp src/ui/Widgets.cpp
+add_executable(vinyl_render_tests tests/RenderTests.cpp src/ui/Painter.cpp src/ui/Widgets.cpp src/ui/Format.cpp
     src/ui/FlagPainter.cpp src/ui/views/ServersView.cpp src/ui/views/HomeView.cpp
     src/ui/views/ConnectionsView.cpp
     src/ui/views/RoutesView.cpp src/ui/views/SettingsView.cpp)

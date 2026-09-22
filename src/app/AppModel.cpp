@@ -16,7 +16,7 @@
 #include "core/Text.h"
 #include "data/Storage.h"
 #include "net/Http.h"
-#include "net/Ipv6.h"
+#include "net/Host.h"
 #include "net/Ping.h"
 #include "net/Update.h"
 #include "net/Whoami.h"

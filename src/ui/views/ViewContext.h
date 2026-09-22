@@ -11,7 +11,7 @@
 #include "ui/Painter.h"
 #include "ui/Theme.h"
 #include "ui/Widgets.h"
-#include "vpn/Core.h"
+#include "vpn/Tunnel.h"
 #include "vpn/Stats.h"
 
 // все что нужно экрану для отрисовки, менять состояние он не умеет

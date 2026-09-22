@@ -4,7 +4,6 @@
 #include "app/Autostart.h"
 #include "app/Elevation.h"
 #include "app/Log.h"
-#include "app/SystemProxy.h"
 #include "app/Paths.h"
 #include "app/Install.h"
 #include "core/LinkParser.h"
@@ -103,7 +102,7 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
         say(message);
         PostMessageW(target, WM_VINYL_MODEL, 0, 0);
     });
-    core_.onState([target](VpnState, const std::string&) { PostMessageW(target, WM_VINYL_STATE, 0, 0); });
+    tunnel_.onState([target](VpnState, const std::string&) { PostMessageW(target, WM_VINYL_STATE, 0, 0); });
 
     applog::line("загружено серверов: " + std::to_string(model_.state().servers.size()));
 
@@ -587,7 +586,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
             if (vpnWorker_.joinable()) vpnWorker_.join();
             vpnBusy_ = false;
             stats_.stop();
-            core_.stop();
+            tunnel_.stop();
         }
         return 0;
 
@@ -612,9 +611,9 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         if (appsWorker_.joinable()) appsWorker_.join();
         model_.stop();
         stats_.stop();
-        core_.stop();
+        tunnel_.stop();
         // ядро снимает системный прокси само, но если его прибили — подчистим
-        sysproxy::clearIfOurs();
+        Tunnel::clearStaleSystemProxy();
         KillTimer(hwnd_, kTickTimer);
         KillTimer(hwnd_, kSubTimer);
         removeTray();
@@ -999,22 +998,22 @@ void MainWindow::runVpn(bool connect) {
 
     vpnWorker_ = std::thread([this, connect, group, routing = state.routing, settings = state.settings] {
         stats_.stop();
-        core_.stop();
-        if (connect) core_.start(group, routing, settings);
+        tunnel_.stop();
+        if (connect) tunnel_.start(group, routing, settings);
         PostMessageW(hwnd_, WM_VINYL_VPN_DONE, 0, 0);
     });
 }
 
 void MainWindow::applyVpnState() {
     VpnState before = vpn_;
-    VpnState state = core_.state();
+    VpnState state = tunnel_.state();
     if (vpnBusy_ && (state == VpnState::Stopped || state == VpnState::Stopping)) return;
 
     if (blocking_) {
         // Ядро работает, но это глухой туннель: наружу он никого не пускает.
         // Для человека это по-прежнему переподключение, так и показываем.
         vpn_ = state == VpnState::Error ? VpnState::Error : VpnState::Starting;
-        vpnError_ = text::wide(core_.message());
+        vpnError_ = text::wide(tunnel_.message());
         updateTrayTip();
         updateTimer();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1022,14 +1021,14 @@ void MainWindow::applyVpnState() {
     }
 
     vpn_ = state;
-    vpnError_ = text::wide(core_.message());
+    vpnError_ = text::wide(tunnel_.message());
 
     if (vpn_ != VpnState::Running) cachedActive_.clear();
     if (vpn_ == VpnState::Running && before != VpnState::Running) {
         // Про восстановление говорим только если до этого рвалось: иначе это обычное
         // подключение, и сообщать не о чем.
         if (reconnectTry_ > 0) trayNotify(L"Vinyl", L"Связь восстановлена");
-        stats_.start(core_.apiPort());
+        stats_.start(tunnel_.apiPort());
         reconnectTry_ = 0;
         wasRunning_ = true;
         model_.rememberConnected(connectedServer_.id);
@@ -1092,8 +1091,8 @@ void MainWindow::blockTraffic() {
     InvalidateRect(hwnd_, nullptr, FALSE);
     vpnWorker_ = std::thread([this, settings = cached_.settings] {
         stats_.stop();
-        core_.stop();
-        core_.startBlocking(settings);
+        tunnel_.stop();
+        tunnel_.startBlocking(settings);
         PostMessageW(hwnd_, WM_VINYL_VPN_DONE, 0, 0);
     });
 }

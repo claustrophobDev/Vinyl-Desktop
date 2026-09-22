@@ -8,7 +8,7 @@
 #include "app/Install.h"
 #include "app/Log.h"
 #include "app/Paths.h"
-#include "app/SystemProxy.h"
+#include "vpn/Tunnel.h"
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
     bool preview = false;   // отладочный запуск рядом с настоящим
@@ -55,7 +55,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
     applog::line(tray ? "запуск в трее" : "запуск");
 
     // в прошлый раз ядро могли прибить вместе с настройками прокси в системе
-    sysproxy::clearIfOurs();
+    Tunnel::clearStaleSystemProxy();
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 

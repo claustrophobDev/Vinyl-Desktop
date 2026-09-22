@@ -18,8 +18,8 @@
 #include "data/Models.h"
 #include "net/Http.h"
 #include "net/Ping.h"
-#include "net/Ports.h"
-#include "vpn/Core.h"
+#include "net/Host.h"
+#include "vpn/Tunnel.h"
 #include "vpn/Stats.h"
 
 namespace {
@@ -210,7 +210,7 @@ static int checkVpn(const std::string& link, int seconds) {
     }
     printf("сервер: %s  %s:%d\n", server.name.c_str(), server.host.c_str(), server.port);
 
-    VpnCore core;
+    Tunnel core;
     Routing routing;
     Settings settings;
 
@@ -273,7 +273,7 @@ static int checkStop() {
         R"("experimental":{"clash_api":{"external_controller":"127.0.0.1:)" +
         std::to_string(apiPort) + R"("}}})";
 
-    VpnCore core;
+    Tunnel core;
     if (!core.startWithConfig(config, true, apiPort)) {
         printf("ядро не запустилось: %s\n", core.message().c_str());
         return 1;
@@ -344,7 +344,7 @@ static int checkStress(int cycles) {
     // берем после него: иначе за утечку примешь обычный разогрев.
     DWORD handlesBefore = 0;
 
-    VpnCore core;
+    Tunnel core;
     int killed = 0;
     ULONGLONG slowest = 0;
     for (int i = 1; i <= cycles; i++) {
