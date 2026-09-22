@@ -46,6 +46,7 @@ struct ViewContext {
     // не дали прав администратора: предлагаем режим, которому они не нужны
     bool proxyHint;
     bool checkingWhere;
+    int logSource;   // 0 — журнал ядра, 1 — свой
     bool autostart;
     bool editingAdd;
     bool editingDomain;

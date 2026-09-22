@@ -177,6 +177,7 @@ ViewContext MainWindow::makeContext() {
         model_.needReconnect(),
         proxyHint_,
         cachedCheckingWhere_,
+        (int)logSource_,
         cachedAutostart_,
         editTarget_ == EditTarget::Add,
         editTarget_ == EditTarget::Domain,
@@ -1025,6 +1026,9 @@ void MainWindow::applyVpnState() {
 
     if (vpn_ != VpnState::Running) cachedActive_.clear();
     if (vpn_ == VpnState::Running && before != VpnState::Running) {
+        // Про восстановление говорим только если до этого рвалось: иначе это обычное
+        // подключение, и сообщать не о чем.
+        if (reconnectTry_ > 0) trayNotify(L"Vinyl", L"Связь восстановлена");
         stats_.start(core_.apiPort());
         reconnectTry_ = 0;
         wasRunning_ = true;
@@ -1048,6 +1052,11 @@ void MainWindow::applyVpnState() {
             applog::line("туннель оборвался, попытка " + std::to_string(reconnectTry_) +
                          " через " + std::to_string(delay / 1000) + " с");
             say(guard ? "Связь потеряна, трафик заблокирован" : "Соединение потеряно, переподключаемся");
+            // только на первой попытке: дальше это был бы спам
+            if (reconnectTry_ == 1) {
+                trayNotify(L"Vinyl", guard ? L"Связь потеряна, трафик заблокирован"
+                                           : L"Связь потеряна, переподключаемся");
+            }
             scheduleReconnect(delay);
             if (guard) blockTraffic();
         } else {
@@ -1203,6 +1212,15 @@ void MainWindow::onClick(int id) {
     case ActTransportBase: model_.setTransport(Transport::Tunnel); break;
     case ActTransportBase + 1: model_.setTransport(Transport::Proxy); break;
     case ActCheckIp: model_.checkWhereAmI(); break;
+    case ActLogSourceBase:
+    case ActLogSourceBase + 1: {
+        const LogSource wanted = id == ActLogSourceBase ? LogSource::Core : LogSource::App;
+        if (wanted == logSource_) break;
+        logSource_ = wanted;
+        reloadLog();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        break;
+    }
     case ActUseProxyMode:
         // человек согласился на режим без прав прямо с карточки ошибки
         model_.setTransport(Transport::Proxy);
@@ -1311,7 +1329,10 @@ void MainWindow::pasteFromClipboard() {
 
 void MainWindow::reloadLog() {
     logLines_.clear();
-    std::ifstream in(paths::coreLogFile().c_str(), std::ios::binary | std::ios::ate);
+    // Журнала два: ядро пишет про соединения и обрывы, мы — про то, что решила сама
+    // программа (какой порт заняли, почему выключили ipv6, что ушло в группу автовыбора).
+    const std::wstring path = logSource_ == LogSource::App ? paths::logFile() : paths::coreLogFile();
+    std::ifstream in(path.c_str(), std::ios::binary | std::ios::ate);
     if (!in) return;
 
     // Для экрана нужны последние строки, а не весь многомегабайтный журнал.
@@ -1567,6 +1588,23 @@ void MainWindow::updateTrayTip() {
     nid.uFlags = NIF_TIP;
     std::wstring tip = L"Vinyl — " + statusText(vpn_);
     wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void MainWindow::trayNotify(const std::wstring& title, const std::wstring& text) {
+    // Окно на экране — там уже виден и статус, и тост, второй раз дергать человека незачем.
+    if (!trayAdded_ || destroying_) return;
+    if (IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) return;
+
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayId;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_NONE;
+    wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, text.c_str(), _TRUNCATE);
+    // если уведомления у человека выключены, винда просто ничего не покажет
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 

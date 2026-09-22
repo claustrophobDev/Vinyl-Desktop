@@ -40,6 +40,7 @@ enum Action {
     ActSortBase = 84,        // +0..3 как сортировать список серверов
     ActUseProxyMode = 88,    // с карточки ошибки: включить режим без прав и подключиться
     ActCheckIp,              // спросить у сети, с какого адреса нас видно
+    ActLogSourceBase = 90,   // +0..1 чей журнал показываем: ядра или свой
 
     ActServerBase = 0x1000000,
     ActServerDelete = 0x2000000,
@@ -56,3 +57,4 @@ static_assert(ActIpv6 > ActDnsBase + 2);
 static_assert(ActPaste > ActNavBase + 4);
 static_assert(ActServerBase > ActTransportBase + 1);
 static_assert(ActUseProxyMode > ActSortBase + 3);
+static_assert(ActLogSourceBase > ActCheckIp);

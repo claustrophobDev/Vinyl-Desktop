@@ -64,7 +64,7 @@ int main() {
         D2D1_RECT_F edit{};
         w::FieldEdit editState;
         ViewContext context{p, ui, app, pings, refreshing, apps, logs, empty, empty, query, empty, empty, empty, stats, live, nullptr, &edit,
-                            VpnState::Stopped, false, false, false, false, false, false, false,
+                            VpnState::Stopped, false, false, false, false, false, false, false, 0,
                             ActNone, empty, editState,
                             0.f, 0.f, 0.f, 0.f, false};
         ServersView view;
@@ -186,6 +186,26 @@ int main() {
         context.vpn = VpnState::Stopped;
         context.scroll = 0.f;
         live.clear();
+
+        // Журнал переключается между ядром и программой: обе раскладки должны рисоваться
+        // и на пустом списке, и на длинном.
+        SettingsView logCard;
+        for (int source : { 0, 1 }) {
+            context.logSource = source;
+            for (int filled = 0; filled < 2; ++filled) {
+                if (filled) {
+                    for (int i = 0; i < 40; ++i) {
+                        logs.push_back(L"12:00:0" + std::to_wstring(i % 10) + L"  строка журнала");
+                    }
+                }
+                ui.reset();
+                p.begin(theme::background);
+                logCard.draw(context, compact);
+                check(p.end(), "log card renders for both sources");
+                logs.clear();
+            }
+        }
+        context.logSource = 0;
 
         ui.hot = ActAutoConnect;
         check(ui.animate(1.f / 60.f, true), "hover requests animation frames");

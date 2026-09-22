@@ -25,6 +25,9 @@
 enum class Tab { Home = 0, Servers = 1, Routes = 2, Connections = 3, Settings = 4 };
 inline const int kTabCount = 5;
 
+// чей журнал показываем в настройках
+enum class LogSource { Core = 0, App = 1 };
+
 // куда сейчас печатает пользователь
 enum class EditTarget { None, Add, Domain, AppSearch, ServerSearch };
 
@@ -83,6 +86,8 @@ private:
     void syncSearch();
 
     void addTray();
+    // всплывающая подсказка в трее: только когда окна не видно и только по делу
+    void trayNotify(const std::wstring& title, const std::wstring& text);
     void removeTray();
     void trayMenu();
     void updateTrayTip();
@@ -182,6 +187,7 @@ private:
     std::vector<processes::Item> loadedApps_;
     bool appsLoading_ = false;
     std::vector<std::wstring> logLines_;
+    LogSource logSource_ = LogSource::Core;
 
     mutable std::mutex toastMutex_;
     std::wstring toast_;

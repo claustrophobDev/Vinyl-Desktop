@@ -135,14 +135,22 @@ float SettingsView::drawDns(ViewContext& c, D2D1_RECT_F list, float y, float wid
 
 float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
-    const D2D1_RECT_F card = D2D1::RectF(list.left, y, list.left + width, y + p.dp(312.f));
+    const D2D1_RECT_F card = D2D1::RectF(list.left, y, list.left + width, y + p.dp(356.f));
     w::card(c.ui, card);
+    const bool ownLog = c.logSource == 1;
     p.text(L"Журнал подключения", Font::TitleMedium,
            D2D1::RectF(card.left + p.dp(22.f), card.top + p.dp(16.f), card.right - p.dp(380.f), card.top + p.dp(42.f)),
            theme::text, Align::Left, VAlign::Middle);
-    p.text(L"События и диагностика ядра", Font::BodyMedium,
+    p.text(ownLog ? L"Что решала сама программа" : L"Что пишет ядро sing-box", Font::BodyMedium,
            D2D1::RectF(card.left + p.dp(22.f), card.top + p.dp(43.f), card.right - p.dp(380.f), card.top + p.dp(63.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
+
+    // Журналов два, и полезны оба: в одном соединения и обрывы, в другом — почему
+    // программа выбрала такой порт, режим и сервер.
+    w::segmented(c.ui, D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(74.f),
+                                   card.left + p.dp(18.f) + std::min(p.dp(260.f), width * .36f),
+                                   card.top + p.dp(112.f)),
+                 { L"Ядро", L"Программа" }, ownLog ? 1 : 0, ActLogSourceBase);
 
     const float by = card.top + p.dp(22.f);
     float bx = card.right - p.dp(18.f);
@@ -155,7 +163,7 @@ float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float wid
     w::secondaryButton(c.ui, D2D1::RectF(bx - p.dp(96.f), by, bx, by + p.dp(38.f)),
                        L"Файлы", glyph::folder, ActLogFolder);
 
-    const D2D1_RECT_F box = D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(80.f),
+    const D2D1_RECT_F box = D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(124.f),
                                          card.right - p.dp(18.f), card.bottom - p.dp(18.f));
     p.round(box, p.dp(10.f), theme::backgroundDeep);
     p.roundBorder(box, p.dp(10.f), theme::stroke());
@@ -165,7 +173,8 @@ float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float wid
         p.text(glyph::terminal, Font::Icon,
                D2D1::RectF(box.left, cy - p.dp(43.f), box.right, cy - p.dp(10.f)),
                theme::textMuted, Align::Center, VAlign::Middle);
-        p.text(L"Здесь появятся события подключения", Font::BodyMedium,
+        p.text(ownLog ? L"Здесь появятся решения программы" : L"Здесь появятся события подключения",
+               Font::BodyMedium,
                D2D1::RectF(box.left + p.dp(20.f), cy, box.right - p.dp(20.f), cy + p.dp(26.f)),
                theme::textMuted, Align::Center, VAlign::Middle);
     } else {
