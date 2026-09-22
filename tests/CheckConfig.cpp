@@ -14,9 +14,11 @@
 #include "core/Errors.h"
 #include "core/LinkParser.h"
 #include "core/SingBoxConfig.h"
+#include "core/Text.h"
 #include "data/Models.h"
 #include "net/Http.h"
 #include "net/Ping.h"
+#include "net/Ports.h"
 #include "vpn/Core.h"
 #include "vpn/Stats.h"
 
@@ -98,7 +100,10 @@ int dump(const std::string& dir, const std::string& name, const std::string& lin
     }
     try {
         Proxy proxy = LinkParser::toProxy(link);
-        std::string config = SingBoxConfig::build(proxy, routing, settings);
+        // геопапку подставляем настоящую: так в конфиге появляется initial_path,
+        // без которого ядро не стартует, когда наборы не скачались
+        std::string config = SingBoxConfig::build(proxy, routing, settings, SingBoxConfig::Ports(),
+                                                  text::narrow(paths::geoDir()));
         std::string path = dir + "\\" + name + ".json";
         if (!writeFile(path, config)) {
             printf("  %-22s НЕ ЗАПИСАЛСЯ ФАЙЛ\n", name.c_str());
@@ -216,7 +221,7 @@ static int checkVpn(const std::string& link, int seconds) {
     printf("ядро запущено, держим %d секунд\n", seconds);
 
     TrafficStats stats;
-    stats.start();
+    stats.start(core.apiPort());
     for (int i = 0; i < seconds; i++) {
         Sleep(1000);
         if (core.state() != VpnState::Running) {
@@ -250,19 +255,40 @@ static int checkStop() {
     }
     applog::open();
 
+    // Порты подбираем: рядом может работать настоящий Vinyl или чужой клиент.
+    const int apiPort = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
+    const int inPort = net::freePort(18080, 20);
+    if (apiPort == 0 || inPort == 0) {
+        printf("не нашлось свободных портов, пропускаем\n");
+        return 2;
+    }
+
     std::string config =
         R"({"log":{"level":"warn","timestamp":false},)"
         R"("dns":{"servers":[{"type":"local","tag":"local"}],"final":"local"},)"
-        R"("inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":18080}],)"
+        R"("inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":)" +
+        std::to_string(inPort) + R"(}],)"
         R"("outbounds":[{"type":"direct","tag":"direct"}],)"
-        R"("route":{"final":"direct","default_domain_resolver":"local"}})";
+        R"("route":{"final":"direct","default_domain_resolver":"local"},)"
+        R"("experimental":{"clash_api":{"external_controller":"127.0.0.1:)" +
+        std::to_string(apiPort) + R"("}}})";
 
     VpnCore core;
-    if (!core.startWithConfig(config)) {
+    if (!core.startWithConfig(config, true, apiPort)) {
         printf("ядро не запустилось: %s\n", core.message().c_str());
         return 1;
     }
-    printf("ядро работает\n");
+    printf("ядро работает, порты %d и %d\n", inPort, apiPort);
+
+    // Запуск обязан возвращаться только когда ядро действительно готово: раз start
+    // отдал управление, его api должен отвечать прямо сейчас, без всякого ожидания.
+    const std::string probe = "http://127.0.0.1:" + std::to_string(apiPort) + "/version";
+    if (!http::get(probe, nullptr, 1000).ok) {
+        printf("ядро сказало что поднялось, но api молчит\n");
+        core.stop();
+        return 1;
+    }
+    printf("api ответил сразу после запуска\n");
     Sleep(2000);
     if (core.state() != VpnState::Running) {
         printf("ядро умерло само: %s\n", core.message().c_str());
@@ -287,9 +313,82 @@ static int checkStop() {
     return graceful ? 0 : 1;
 }
 
+// Много кругов подряд: человек щёлкает переподключением, программа сама поднимает
+// туннель после обрывов и после сна. Ищем залипания и утечку хендлов на ядре.
+static int checkStress(int cycles) {
+    paths::ensureDataDir();
+    if (GetFileAttributesW(paths::coreExe().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        printf("рядом нет core/sing-box.exe, пропускаем\n");
+        return 2;
+    }
+    applog::open();
+
+    const int apiPort = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
+    const int inPort = net::freePort(18080, 20);
+    if (apiPort == 0 || inPort == 0) {
+        printf("не нашлось свободных портов, пропускаем\n");
+        return 2;
+    }
+
+    const std::string config =
+        R"({"log":{"level":"warn","timestamp":false},)"
+        R"("dns":{"servers":[{"type":"local","tag":"local"}],"final":"local"},)"
+        R"("inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":)" +
+        std::to_string(inPort) + R"(}],)"
+        R"("outbounds":[{"type":"direct","tag":"direct"}],)"
+        R"("route":{"final":"direct","default_domain_resolver":"local"},)"
+        R"("experimental":{"clash_api":{"external_controller":"127.0.0.1:)" +
+        std::to_string(apiPort) + R"("}}})";
+
+    // Первый круг прогревает пулы winhttp и подтягивает драйверы, поэтому точку отсчета
+    // берем после него: иначе за утечку примешь обычный разогрев.
+    DWORD handlesBefore = 0;
+
+    VpnCore core;
+    int killed = 0;
+    ULONGLONG slowest = 0;
+    for (int i = 1; i <= cycles; i++) {
+        if (!core.startWithConfig(config, true, apiPort)) {
+            printf("круг %d: ядро не поднялось: %s\n", i, core.message().c_str());
+            applog::close();
+            return 1;
+        }
+        const ULONGLONG started = GetTickCount64();
+        core.stop();
+        const ULONGLONG spent = GetTickCount64() - started;
+        if (spent > slowest) slowest = spent;
+        if (!core.stoppedGracefully()) killed++;
+        if (core.state() != VpnState::Stopped) {
+            printf("круг %d: после остановки состояние не Stopped\n", i);
+            applog::close();
+            return 1;
+        }
+        if (i == 1) GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+    }
+
+    DWORD handlesAfter = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    const long long leaked = (long long)handlesAfter - (long long)handlesBefore;
+
+    printf("кругов %d, самая долгая остановка %llu мс, прибивать пришлось %d раз\n",
+           cycles, slowest, killed);
+    printf("хендлов после первого круга %lu, в конце %lu\n", (unsigned long)handlesBefore, (unsigned long)handlesAfter);
+    applog::close();
+
+    // пара хендлов туда-сюда это нормально, а вот рост почти на каждом круге — уже течь
+    if (leaked > cycles / 2) {
+        printf("похоже на утечку хендлов\n");
+        return 1;
+    }
+    return killed == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--stoptest") {
         return checkStop();
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--stress") {
+        return checkStress(argc >= 3 ? atoi(argv[2]) : 20);
     }
     if (argc >= 3 && std::string(argv[1]) == "--sub") {
         return checkSubscription(argv[2]);
@@ -313,6 +412,57 @@ int main(int argc, char** argv) {
     printf("\nразделение трафика по процессам:\n");
     bad += dump(dir, "split-only", kSamples[0].link, routingFor(AppMode::Only), settings);
     bad += dump(dir, "split-except", kSamples[0].link, routingFor(AppMode::Except), settings);
+
+    printf("\nглухой туннель, он же защита при обрыве:\n");
+    {
+        std::string path = dir + "/blocking.json";
+        if (writeFile(path, SingBoxConfig::buildBlocking(settings))) {
+            printf("  %-22s ->  blocking.json\n", "kill switch");
+        } else {
+            printf("  %-22s НЕ ЗАПИСАЛСЯ ФАЙЛ\n", "kill switch");
+            bad++;
+        }
+    }
+
+    printf("\nгруппа автовыбора:\n");
+    {
+        // Собираем группу из всех протоколов сразу: так проверяется, что ядро принимает
+        // urltest с любым участником, а не только с vless.
+        SingBoxConfig::Target target;
+        for (const Sample& sample : kSamples) {
+            try {
+                const std::string tag = std::string("srv-") + sample.file;
+                Proxy member = LinkParser::toProxy(sample.link, tag);
+                // wireguard живет в отдельной секции и участником группы быть не может
+                if (member.isEndpoint) continue;
+                target.group.push_back({ tag, member });
+            } catch (const std::exception&) {
+                continue;
+            }
+        }
+        std::string path = dir + "/auto-group.json";
+        if (writeFile(path, SingBoxConfig::build(target, routingFor(AppMode::All), settings,
+                                                SingBoxConfig::Ports(), text::narrow(paths::geoDir())))) {
+            printf("  %-22s участников %zu  ->  auto-group.json\n", "автовыбор", target.group.size());
+        } else {
+            printf("  %-22s НЕ ЗАПИСАЛСЯ ФАЙЛ\n", "автовыбор");
+            bad++;
+        }
+    }
+
+    printf("\nрежим без прав администратора:\n");
+    Settings viaProxy;
+    viaProxy.transport = Transport::Proxy;
+    bad += dump(dir, "system-proxy", kSamples[0].link, routingFor(AppMode::All), viaProxy);
+    {
+        std::string path = dir + "/system-proxy-blocking.json";
+        if (writeFile(path, SingBoxConfig::buildBlocking(viaProxy))) {
+            printf("  %-22s ->  system-proxy-blocking.json\n", "kill switch");
+        } else {
+            printf("  %-22s НЕ ЗАПИСАЛСЯ ФАЙЛ\n", "kill switch");
+            bad++;
+        }
+    }
 
     printf("\nвключенный ipv6:\n");
     Settings withIpv6;

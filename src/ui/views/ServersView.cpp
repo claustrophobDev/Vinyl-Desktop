@@ -10,8 +10,9 @@
 using w::alpha;
 
 void ServersView::prepare(const ViewContext& c) {
-    if (!dirty_ && search_ == c.serverSearch) return;
+    if (!dirty_ && search_ == c.serverSearch && sort_ == c.state.settings.sort) return;
     dirty_ = false;
+    sort_ = c.state.settings.sort;
     search_ = c.serverSearch;
     std::wstring query = search_;
     CharLowerBuffW(query.data(), static_cast<DWORD>(query.size()));
@@ -31,6 +32,13 @@ void ServersView::prepare(const ViewContext& c) {
         else group->second.push_back(i);
         ++found_;
     }
+
+    // Порядок считаем здесь же, один раз на изменение списка: в подписке бывают тысячи
+    // серверов, и сортировать их каждый кадр было бы расточительно.
+    for (auto& group : groups_) {
+        sortServers(c.state.servers, group.second, sort_, c.pings, c.state.favorites);
+    }
+    sortServers(c.state.servers, manual_, sort_, c.pings, c.state.favorites);
 }
 
 float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
@@ -41,14 +49,13 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
     std::wstring subtitle = c.serverSearch.empty() ? std::to_wstring(count) + L" " + fmt::serversWord(count) :
                             std::to_wstring(found_) + L" из " + std::to_wstring(count);
     if (c.pinging) subtitle += L" · проверяем пинг";
-    w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right - p.dp(220.f), area.top + p.dp(52.f)),
+    w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right - p.dp(300.f), area.top + p.dp(52.f)),
                     L"Серверы", subtitle);
     const float buttonR = p.dp(21.f);
     const float cy = area.top + p.dp(26.f);
-    float bx = area.right - buttonR;
-    w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::add, ActAddOpen,
-                    theme::text, theme::accent);
-    bx -= p.dp(52.f);
+    w::primaryButton(c.ui, D2D1::RectF(area.right - p.dp(136.f), cy - buttonR, area.right, cy + buttonR),
+                     L"Добавить", glyph::add, ActAddOpen);
+    float bx = area.right - p.dp(169.f);
     w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::paste, ActPaste,
                     theme::textSecond, theme::surface);
     if (!state.subscriptions.empty()) {
@@ -79,12 +86,25 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
                  ActServerSearch, editingSearch ? &c.editState : nullptr);
     }
 
-    D2D1_RECT_F list = D2D1::RectF(area.left, area.top + p.dp(122.f), area.right, area.bottom);
+    // Панели присылают серверы в своем порядке, и людям, которые к нему привыкли,
+    // ломать его нельзя. Поэтому "как в подписке" остается первым и стоит по умолчанию.
+    const float sortTop = area.top + p.dp(120.f);
+    const float sortRight = area.left + std::min(p.dp(520.f), (area.right - area.left) * .62f);
+    w::segmented(c.ui, D2D1::RectF(area.left, sortTop, sortRight, sortTop + p.dp(38.f)),
+                 { L"Как в подписке", L"По пингу", L"По имени", L"По стране" },
+                 static_cast<int>(state.settings.sort), ActSortBase);
+    if (!state.favorites.empty()) {
+        p.text(L"Избранные всегда сверху", Font::BodyMedium,
+               D2D1::RectF(sortRight + p.dp(20.f), sortTop, area.right, sortTop + p.dp(38.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
+    }
+
+    D2D1_RECT_F list = D2D1::RectF(area.left, area.top + p.dp(170.f), area.right, area.bottom);
     p.pushClip(list);
     p.offset(0, -c.scroll);
     c.ui.offsetY = -c.scroll;
     float y = list.top;
-    const float rowHeight = p.dp(66.f);
+    const float rowHeight = p.dp(72.f);
     if (c.serverSearch.empty()) {
         D2D1_RECT_F row = D2D1::RectF(list.left, y, list.right - p.dp(10.f), y + rowHeight);
         const bool selected = state.selectedId == kAutoServerId;
@@ -96,13 +116,13 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
             p.text(L"Автовыбор", Font::TitleMedium,
                    D2D1::RectF(row.left + p.dp(64.f), row.top + p.dp(10.f), row.right - p.dp(40.f), middle + p.dp(1.f)),
                    theme::text, Align::Left, VAlign::Bottom);
-            p.text(L"Сервер с наименьшим пингом", Font::BodyMedium,
+            p.text(L"Лучшее соединение из доступных", Font::BodyMedium,
                    D2D1::RectF(row.left + p.dp(64.f), middle + p.dp(2.f), row.right - p.dp(40.f), row.bottom),
                    theme::textMuted, Align::Left, VAlign::Top);
             if (selected) {
                 D2D1_POINT_2F at = D2D1::Point2F(row.right - p.dp(27.f), middle);
                 p.glow(at, p.dp(20.f), theme::accent, 0.30f);
-                p.circleGradient(at, p.dp(11.f), theme::accentCool, theme::accentWarm);
+                p.circleGradient(at, p.dp(11.f), theme::primary, theme::accentDeep);
                 p.text(glyph::check, Font::Icon,
                        D2D1::RectF(at.x - p.dp(11.f), at.y - p.dp(11.f), at.x + p.dp(11.f), at.y + p.dp(11.f)),
                        D2D1::ColorF(0xFFFFFF), Align::Center, VAlign::Middle);
@@ -229,8 +249,10 @@ void ServersView::drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, i
     const float left = r.left + p.dp(68.f);
     float right = r.right - p.dp(16.f);
 
+    const bool favorite = c.state.favorites.count(server.id) > 0;
     D2D1_RECT_F del = D2D1::RectF(right - p.dp(30.f), cy - p.dp(15.f), right, cy + p.dp(15.f));
-    const bool overRow = c.ui.isHot(ActServerBase + index) || c.ui.isHot(ActServerDelete + index);
+    const bool overRow = c.ui.isHot(ActServerBase + index) || c.ui.isHot(ActServerDelete + index) ||
+                         c.ui.isHot(ActServerFav + index);
     if (overRow) {
         const bool overDel = c.ui.isHot(ActServerDelete + index);
         if (overDel) p.round(del, p.dp(9.f), alpha(theme::danger, 0.16f));
@@ -239,10 +261,22 @@ void ServersView::drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, i
         c.ui.zone(del, ActServerDelete + index);
         right -= p.dp(38.f);
     }
+    // Звездочку показываем всегда, если она стоит: иначе непонятно, почему сервер
+    // уехал наверх списка. У остальных строк она появляется под мышкой.
+    if (favorite || overRow) {
+        D2D1_RECT_F star = D2D1::RectF(right - p.dp(30.f), cy - p.dp(15.f), right, cy + p.dp(15.f));
+        const bool overStar = c.ui.isHot(ActServerFav + index);
+        if (overStar) p.round(star, p.dp(9.f), alpha(theme::accent, 0.16f));
+        p.text(favorite ? glyph::starFill : glyph::star, Font::Icon, star,
+               favorite ? theme::accentWarm : (overStar ? theme::accentBright : theme::textMuted),
+               Align::Center, VAlign::Middle);
+        c.ui.zone(star, ActServerFav + index);
+        right -= p.dp(38.f);
+    }
     if (selected) {
         D2D1_POINT_2F at = D2D1::Point2F(right - p.dp(11.f), cy);
         p.glow(at, p.dp(20.f), theme::accent, 0.30f);
-        p.circleGradient(at, p.dp(11.f), theme::accentCool, theme::accentWarm);
+        p.circleGradient(at, p.dp(11.f), theme::primary, theme::accentDeep);
         p.text(glyph::check, Font::Icon,
                D2D1::RectF(at.x - p.dp(11.f), at.y - p.dp(11.f), at.x + p.dp(11.f), at.y + p.dp(11.f)),
                D2D1::ColorF(0xFFFFFF), Align::Center, VAlign::Middle);
@@ -269,44 +303,49 @@ void ServersView::drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, i
 
 void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
     Painter& p = c.p;
-    const float cx = (area.left + area.right) / 2.f;
-    const float cy = (area.top + area.bottom) / 2.f;
+    const float width = area.right - area.left;
+    const float height = area.bottom - area.top;
+    const float pad = p.dp(36.f);
+    const auto panel = D2D1::RectF(area.left, area.top + p.dp(18.f), area.right, area.bottom - p.dp(12.f));
+    p.roundGradient(panel, p.dp(24.f), theme::surfaceTop, theme::surface, Grad::Diagonal);
+    p.roundBorder(panel, p.dp(24.f), theme::stroke());
+    const float left = panel.left + pad;
+    const float top = panel.top + std::max(p.dp(34.f), (height - p.dp(370.f)) * .4f);
+    const float textRight = panel.left + width * .60f;
+    p.text(L"ВАША КОЛЛЕКЦИЯ", Font::LabelSmall, D2D1::RectF(left, top, textRight, top + p.dp(20.f)), theme::accent);
+    p.text(L"Мир ближе,", Font::Hero, D2D1::RectF(left - p.dp(2.f), top + p.dp(33.f), textRight, top + p.dp(95.f)), theme::text);
+    p.text(L"чем кажется.", Font::Hero, D2D1::RectF(left - p.dp(2.f), top + p.dp(88.f), textRight, top + p.dp(153.f)), theme::textSecond);
+    p.text(L"Добавьте подписку — и все ваши серверы", Font::BodyLarge,
+           D2D1::RectF(left, top + p.dp(175.f), textRight, top + p.dp(200.f)), theme::textSecond);
+    p.text(L"появятся здесь. Или начните с одного ключа.", Font::BodyLarge,
+           D2D1::RectF(left, top + p.dp(201.f), textRight, top + p.dp(226.f)), theme::textMuted);
 
-    // вместо голого кружка рисуем ту же пластинку, что и на главной, только маленькую
-    const D2D1_POINT_2F disc = D2D1::Point2F(cx, cy - p.dp(96.f));
-    const float radius = p.dp(46.f);
-    p.glow(disc, radius * 2.2f, theme::accent, 0.22f);
-    p.shadow(D2D1::RectF(disc.x - radius, disc.y - radius, disc.x + radius, disc.y + radius),
-             radius, p.dp(18.f), 0.5f, p.dp(6.f));
-    p.circleGradient(disc, radius, D2D1::ColorF(0x241F36), D2D1::ColorF(0x07060C));
-    for (int i = 0; i < 5; i++) {
-        p.ring(disc, radius * (0.52f + i * 0.09f), D2D1::ColorF(0xFFFFFF, i % 2 ? 0.05f : 0.08f), 0.8f);
-    }
-    p.ring(disc, radius - 0.75f, D2D1::ColorF(0xFFFFFF, 0.12f), 1.2f);
-    p.circleGradient(disc, radius * 0.38f, theme::accent, theme::accentDeep);
-    p.circle(disc, radius * 0.08f, theme::background);
+    // Схема орбит — иллюстрация коллекции, без вымышленных серверов или показателей.
+    const auto center = D2D1::Point2F(panel.left + width * .80f, top + p.dp(130.f));
+    const float radius = std::min(p.dp(108.f), width * .145f);
+    p.glow(center, radius * 1.65f, theme::accent, .13f);
+    p.pushTransform(D2D1::Matrix3x2F::Scale(.75f, 1.f, center) * D2D1::Matrix3x2F::Rotation(-28.f, center));
+    for (int i = 0; i < 4; ++i) p.ring(center, radius * (.45f + .18f * i), alpha(theme::accentCool, .14f + .03f * i), p.dp(1.f));
+    p.arc(center, radius * .99f, -90.f, 84.f, theme::accent, p.dp(2.f));
+    p.circle(D2D1::Point2F(center.x, center.y - radius * .99f), p.dp(5.f), theme::accentBright);
+    p.popTransform();
+    p.circleGradient(center, p.dp(30.f), theme::recordLabelTop, theme::recordLabelBottom);
+    p.ring(center, p.dp(30.f), alpha(theme::accent, .35f));
+    p.text(glyph::globe, Font::Icon, D2D1::RectF(center.x - p.dp(20.f), center.y - p.dp(20.f), center.x + p.dp(20.f), center.y + p.dp(20.f)),
+           theme::accent, Align::Center, VAlign::Middle);
 
-    p.text(L"Пока пусто", Font::TitleLarge,
-           D2D1::RectF(area.left, cy - p.dp(34.f), area.right, cy - p.dp(6.f)),
-           theme::text, Align::Center, VAlign::Middle);
-    p.text(L"Скопируйте ссылку на подписку или ключ vless://, trojan://, ss:// и вставьте сюда",
-           Font::BodyLarge, D2D1::RectF(area.left, cy - p.dp(4.f), area.right, cy + p.dp(24.f)),
-           theme::textMuted, Align::Center, VAlign::Middle);
-
-    const float buttonWidth = p.dp(300.f);
-    D2D1_RECT_F paste = D2D1::RectF(cx - buttonWidth / 2, cy + p.dp(46.f),
-                                    cx + buttonWidth / 2, cy + p.dp(46.f) + p.dp(w::kButtonHeight));
-    w::primaryButton(c.ui, paste, L"Вставить из буфера", glyph::paste, ActPaste);
-
-    D2D1_RECT_F manual = D2D1::RectF(cx - buttonWidth / 2, paste.bottom + p.dp(12.f),
-                                     cx + buttonWidth / 2, paste.bottom + p.dp(12.f) + p.dp(w::kButtonHeight));
+    const float controls = std::min(top + p.dp(258.f), panel.bottom - p.dp(c.editingAdd ? 148.f : 110.f));
     if (c.editingAdd) {
-        w::field(c.ui, manual, L"vless://… или ссылка на подписку", c.editValue, ActAddField, &c.editState);
-        D2D1_RECT_F ok = D2D1::RectF(manual.left, manual.bottom + p.dp(12.f),
-                                     manual.right, manual.bottom + p.dp(12.f) + p.dp(w::kButtonHeight));
-        w::primaryButton(c.ui, ok, L"Добавить", glyph::check, ActAddSubmit);
+        const auto field = D2D1::RectF(left, controls, panel.right - pad, controls + p.dp(48.f));
+        w::field(c.ui, field, L"Ссылка на подписку или ключ vless://, trojan://, ss://…", c.editValue, ActAddField, &c.editState);
+        w::primaryButton(c.ui, D2D1::RectF(left, field.bottom + p.dp(14.f), left + p.dp(190.f), field.bottom + p.dp(64.f)),
+                         L"Добавить сервер", glyph::check, ActAddSubmit);
     } else {
-        if (c.editRect != nullptr) *c.editRect = manual;
-        w::secondaryButton(c.ui, manual, L"Ввести вручную", glyph::add, ActAddField);
+        w::primaryButton(c.ui, D2D1::RectF(left, controls, left + p.dp(232.f), controls + p.dp(52.f)),
+                         L"Вставить из буфера", glyph::paste, ActPaste);
+        w::secondaryButton(c.ui, D2D1::RectF(left + p.dp(244.f), controls, left + p.dp(428.f), controls + p.dp(52.f)),
+                           L"Ввести вручную", glyph::add, ActAddField);
+        p.text(L"VLESS  /  VMESS  /  TROJAN  /  SHADOWSOCKS  /  И ДРУГИЕ", Font::LabelSmall,
+               D2D1::RectF(left, controls + p.dp(74.f), panel.right - pad, controls + p.dp(95.f)), theme::textMuted);
     }
 }

@@ -3,27 +3,44 @@
 #include "app/Install.h"
 #include "core/Text.h"
 
+#include <algorithm>
+
+namespace {
+
+float sectionIntro(ViewContext& c, D2D1_RECT_F list, float y, float width,
+                   const wchar_t* title, const wchar_t* first, const wchar_t* second) {
+    Painter& p = c.p;
+    const float rail = std::clamp(width * 0.21f, p.dp(140.f), p.dp(190.f));
+    const D2D1_RECT_F label = D2D1::RectF(list.left, y + p.dp(10.f), list.left + rail, y + p.dp(36.f));
+    p.text(title, Font::TitleMedium, label, theme::text, Align::Left, VAlign::Middle);
+    p.text(first, Font::BodyMedium,
+           D2D1::RectF(label.left, y + p.dp(44.f), label.right, y + p.dp(64.f)), theme::textMuted);
+    p.text(second, Font::BodyMedium,
+           D2D1::RectF(label.left, y + p.dp(65.f), label.right, y + p.dp(85.f)), theme::textMuted);
+    return list.left + rail + p.dp(24.f);
+}
+
+} // namespace
+
 float SettingsView::draw(ViewContext& c, D2D1_RECT_F area) {
     Painter& p = c.p;
-
     w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right, area.top + p.dp(52.f)),
-                    L"Настройки", L"");
+                    L"Настройки", L"Подключение, приватность и диагностика");
 
     D2D1_RECT_F list = D2D1::RectF(area.left, area.top + p.dp(62.f), area.right, area.bottom);
     p.pushClip(list);
-    float dy = -c.scroll;
+    const float dy = -c.scroll;
     p.offset(0, dy);
     c.ui.offsetY = dy;
 
-    float width = list.right - list.left - p.dp(10.f);
-    float y = list.top;
-
+    const float width = list.right - list.left - p.dp(10.f);
+    float y = list.top + p.dp(8.f);
     y = drawConnection(c, list, y, width);
     y = drawDns(c, list, y, width);
     y = drawLog(c, list, y, width);
     y = drawFooter(c, list, y, width);
 
-    float contentHeight = y - list.top + p.dp(24.f);
+    const float contentHeight = y - list.top + p.dp(24.f);
     p.resetOffset();
     c.ui.offsetY = 0.f;
     p.popClip();
@@ -34,10 +51,27 @@ float SettingsView::draw(ViewContext& c, D2D1_RECT_F area) {
 float SettingsView::drawConnection(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
     const Settings& settings = c.state.settings;
+    const float left = sectionIntro(c, list, y, width, L"Подключение",
+                                    L"Готов к работе", L"в нужный момент.");
 
-    w::sectionLabel(c.ui, D2D1::RectF(list.left + p.dp(6.f), y, list.right, y + p.dp(22.f)), L"Подключение");
-    y += p.dp(28.f);
-
+    // Режим стоит первым: от него зависит, спросит ли программа права администратора
+    const bool tunnel = settings.transport == Transport::Tunnel;
+    const D2D1_RECT_F modeCard = D2D1::RectF(left, y, list.left + width, y + p.dp(132.f));
+    w::card(c.ui, modeCard);
+    p.text(L"ЧЕМ ЛОВИМ ТРАФИК", Font::LabelSmall,
+           D2D1::RectF(modeCard.left + p.dp(22.f), modeCard.top + p.dp(16.f),
+                       modeCard.right - p.dp(22.f), modeCard.top + p.dp(34.f)),
+           theme::textMuted, Align::Left, VAlign::Middle);
+    w::segmented(c.ui, D2D1::RectF(modeCard.left + p.dp(18.f), modeCard.top + p.dp(40.f),
+                                   modeCard.right - p.dp(18.f), modeCard.top + p.dp(88.f)),
+                 { L"Туннель", L"Системный прокси" }, tunnel ? 0 : 1, ActTransportBase);
+    p.text(tunnel ? L"Весь трафик системы. При подключении понадобятся права администратора"
+                  : L"Без прав администратора, но только программы, которые ходят через прокси винды",
+           Font::BodyMedium,
+           D2D1::RectF(modeCard.left + p.dp(22.f), modeCard.top + p.dp(96.f),
+                       modeCard.right - p.dp(22.f), modeCard.bottom - p.dp(10.f)),
+           theme::textMuted, Align::Left, VAlign::Middle);
+    y = modeCard.bottom + p.dp(14.f);
     struct Item {
         const wchar_t* icon;
         const wchar_t* title;
@@ -45,102 +79,99 @@ float SettingsView::drawConnection(ViewContext& c, D2D1_RECT_F list, float y, fl
         bool on;
         int id;
     };
-    Item items[3] = {
-        { glyph::power, L"Подключать при запуске", L"Включать VPN, когда открываете Vinyl",
-          settings.autoConnect, ActAutoConnect },
-        { glyph::play, L"Запускать вместе с Windows", L"Vinyl появится в автозагрузке",
-          c.autostart, ActAutostart },
-        { glyph::globe, L"IPv6", L"Отдавать программам IPv6-адреса", settings.ipv6, ActIpv6 },
+    const Item items[] = {
+        { glyph::power, L"Подключать при запуске", L"Включать VPN при открытии Vinyl", settings.autoConnect, ActAutoConnect },
+        { glyph::play, L"Запускать вместе с Windows", L"Появляться в трее сразу после входа", c.autostart, ActAutostart },
+        { glyph::globe, L"Поддержка IPv6", L"Использовать IPv6-адреса для приложений", settings.ipv6, ActIpv6 },
+        { glyph::shield, L"Не выпускать трафик мимо VPN", L"Блокировать сеть, пока связь восстанавливается",
+          settings.killSwitch, ActKillSwitch },
     };
-
-    D2D1_RECT_F card = D2D1::RectF(list.left, y, list.left + width, y + p.dp(212.f));
+    const int count = (int)(sizeof(items) / sizeof(items[0]));
+    const D2D1_RECT_F card = D2D1::RectF(left, y, list.left + width, y + p.dp(7.f + 82.f * count + 7.f));
     w::card(c.ui, card);
-    for (int i = 0; i < 3; i++) {
-        float rowTop = card.top + p.dp(8.f) + i * p.dp(66.f);
-        D2D1_RECT_F row = D2D1::RectF(card.left, rowTop, card.right, rowTop + p.dp(66.f));
-        if (c.ui.isHot(items[i].id)) {
-            p.roundGradient(w::inset(row, p.dp(8.f), p.dp(3.f)), p.dp(14.f),
-                            w::alpha(D2D1::ColorF(0xFFFFFF), 0.07f),
-                            w::alpha(D2D1::ColorF(0xFFFFFF), 0.015f), Grad::Horizontal);
+    for (int i = 0; i < count; ++i) {
+        const float top = card.top + p.dp(7.f) + i * p.dp(82.f);
+        const D2D1_RECT_F row = D2D1::RectF(card.left, top, card.right, top + p.dp(82.f));
+        const float hover = c.ui.hoverAmount(items[i].id);
+        if (hover > 0.f) {
+            p.round(w::inset(row, p.dp(7.f), p.dp(3.f)), p.dp(12.f), w::alpha(theme::text, 0.045f * hover));
         }
-
         const float cy = (row.top + row.bottom) / 2.f;
-        w::iconTile(c.ui, D2D1::RectF(row.left + p.dp(18.f), cy - p.dp(20.f), row.left + p.dp(58.f), cy + p.dp(20.f)),
-                    items[i].icon, items[i].on ? theme::accentBright : theme::textMuted);
+        p.text(items[i].icon, Font::Icon,
+               D2D1::RectF(row.left + p.dp(20.f), cy - p.dp(15.f), row.left + p.dp(46.f), cy + p.dp(15.f)),
+               items[i].on ? theme::accentBright : theme::textMuted, Align::Center, VAlign::Middle);
         p.text(items[i].title, Font::TitleMedium,
-               D2D1::RectF(row.left + p.dp(72.f), row.top + p.dp(12.f), row.right - p.dp(84.f), cy + p.dp(1.f)),
-               theme::text, Align::Left, VAlign::Bottom);
+               D2D1::RectF(row.left + p.dp(62.f), cy - p.dp(25.f), row.right - p.dp(86.f), cy),
+               theme::text, Align::Left, VAlign::Middle);
         p.text(items[i].subtitle, Font::BodyMedium,
-               D2D1::RectF(row.left + p.dp(72.f), cy + p.dp(2.f), row.right - p.dp(84.f), row.bottom - p.dp(10.f)),
-               theme::textMuted, Align::Left, VAlign::Top);
-        w::toggle(c.ui, D2D1::Point2F(row.right - p.dp(18.f), cy), items[i].on, items[i].id);
+               D2D1::RectF(row.left + p.dp(62.f), cy + p.dp(4.f), row.right - p.dp(86.f), cy + p.dp(25.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
+        w::toggle(c.ui, D2D1::Point2F(row.right - p.dp(22.f), cy), items[i].on, items[i].id);
         c.ui.zone(row, items[i].id);
-        if (i < 2) {
-            w::divider(c.ui, D2D1::RectF(row.left + p.dp(72.f), row.bottom, row.right - p.dp(18.f), row.bottom));
+        if (i < count - 1) {
+            w::divider(c.ui, D2D1::RectF(row.left + p.dp(62.f), row.bottom, row.right - p.dp(22.f), row.bottom));
         }
     }
-    return card.bottom + p.dp(18.f);
+    return card.bottom + p.dp(28.f);
 }
 
 float SettingsView::drawDns(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
-
-    w::sectionLabel(c.ui, D2D1::RectF(list.left + p.dp(6.f), y, list.right, y + p.dp(22.f)), L"DNS");
-    y += p.dp(28.f);
-
-    D2D1_RECT_F card = D2D1::RectF(list.left, y, list.left + width, y + p.dp(114.f));
+    const float left = sectionIntro(c, list, y, width, L"Приватность",
+                                    L"Защищённые", L"DNS-запросы.");
+    const D2D1_RECT_F card = D2D1::RectF(left, y, list.left + width, y + p.dp(124.f));
     w::card(c.ui, card);
-    w::segmented(c.ui, D2D1::RectF(card.left + p.dp(16.f), card.top + p.dp(16.f),
-                                   card.right - p.dp(16.f), card.top + p.dp(64.f)),
-                 { L"Cloudflare", L"Google", L"Quad9" }, (int)c.state.settings.dns, ActDnsBase);
-    p.text(L"Запросы шифруются (DNS-over-HTTPS) и уходят через сервер VPN", Font::BodyMedium,
-           D2D1::RectF(card.left + p.dp(16.f), card.top + p.dp(72.f), card.right - p.dp(16.f), card.bottom - p.dp(10.f)),
+    w::segmented(c.ui, D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(18.f),
+                                   card.right - p.dp(18.f), card.top + p.dp(68.f)),
+                 { L"Cloudflare", L"Google", L"Quad9" }, static_cast<int>(c.state.settings.dns), ActDnsBase);
+    p.text(glyph::shield, Font::Icon,
+           D2D1::RectF(card.left + p.dp(20.f), card.top + p.dp(81.f), card.left + p.dp(40.f), card.top + p.dp(106.f)),
+           theme::accentBright, Align::Center, VAlign::Middle);
+    p.text(L"Шифрование DNS-over-HTTPS через VPN", Font::BodyMedium,
+           D2D1::RectF(card.left + p.dp(50.f), card.top + p.dp(81.f), card.right - p.dp(18.f), card.top + p.dp(106.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
-    return card.bottom + p.dp(18.f);
+    return card.bottom + p.dp(32.f);
 }
 
 float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
-
-    w::sectionLabel(c.ui, D2D1::RectF(list.left + p.dp(6.f), y, list.right, y + p.dp(22.f)), L"Диагностика");
-    y += p.dp(28.f);
-
-    D2D1_RECT_F card = D2D1::RectF(list.left, y, list.left + width, y + p.dp(76.f) + p.dp(240.f));
+    const D2D1_RECT_F card = D2D1::RectF(list.left, y, list.left + width, y + p.dp(312.f));
     w::card(c.ui, card);
+    p.text(L"Журнал подключения", Font::TitleMedium,
+           D2D1::RectF(card.left + p.dp(22.f), card.top + p.dp(16.f), card.right - p.dp(380.f), card.top + p.dp(42.f)),
+           theme::text, Align::Left, VAlign::Middle);
+    p.text(L"События и диагностика ядра", Font::BodyMedium,
+           D2D1::RectF(card.left + p.dp(22.f), card.top + p.dp(43.f), card.right - p.dp(380.f), card.top + p.dp(63.f)),
+           theme::textMuted, Align::Left, VAlign::Middle);
 
-    float cy = card.top + p.dp(38.f);
-    w::iconTile(c.ui, D2D1::RectF(card.left + p.dp(16.f), cy - p.dp(20.f), card.left + p.dp(56.f), cy + p.dp(20.f)),
-                glyph::terminal, theme::accentBright);
-    p.text(L"Журнал ядра", Font::TitleMedium,
-           D2D1::RectF(card.left + p.dp(70.f), card.top + p.dp(14.f), card.right - p.dp(200.f), cy + p.dp(1.f)),
-           theme::text, Align::Left, VAlign::Bottom);
-    p.text(L"Здесь видно, почему не удалось подключиться", Font::BodyMedium,
-           D2D1::RectF(card.left + p.dp(70.f), cy + p.dp(2.f), card.right - p.dp(200.f), card.top + p.dp(66.f)),
-           theme::textMuted, Align::Left, VAlign::Top);
+    const float by = card.top + p.dp(22.f);
+    float bx = card.right - p.dp(18.f);
+    w::secondaryButton(c.ui, D2D1::RectF(bx - p.dp(116.f), by, bx, by + p.dp(38.f)),
+                       L"Обновить", glyph::refresh, ActLogRefresh);
+    bx -= p.dp(124.f);
+    w::secondaryButton(c.ui, D2D1::RectF(bx - p.dp(128.f), by, bx, by + p.dp(38.f)),
+                       L"Копировать", glyph::copy, ActLogCopy);
+    bx -= p.dp(136.f);
+    w::secondaryButton(c.ui, D2D1::RectF(bx - p.dp(96.f), by, bx, by + p.dp(38.f)),
+                       L"Файлы", glyph::folder, ActLogFolder);
 
-    float bx = card.right - p.dp(34.f);
-    w::circleButton(c.ui, D2D1::Point2F(bx, cy), p.dp(18.f), glyph::refresh, ActLogRefresh,
-                    theme::text, theme::surfaceHigh);
-    bx -= p.dp(46.f);
-    w::circleButton(c.ui, D2D1::Point2F(bx, cy), p.dp(18.f), glyph::copy, ActLogCopy,
-                    theme::text, theme::surfaceHigh);
-    bx -= p.dp(46.f);
-    w::circleButton(c.ui, D2D1::Point2F(bx, cy), p.dp(18.f), glyph::list, ActLogFolder,
-                    theme::text, theme::surfaceHigh);
-
-    D2D1_RECT_F box = D2D1::RectF(card.left + p.dp(16.f), card.top + p.dp(76.f),
-                                  card.right - p.dp(16.f), card.bottom - p.dp(16.f));
-    p.roundGradient(box, p.dp(14.f), theme::backgroundDeep, D2D1::ColorF(0x0F0D1A), Grad::Vertical);
-    p.roundBorder(box, p.dp(14.f), theme::stroke());
+    const D2D1_RECT_F box = D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(80.f),
+                                         card.right - p.dp(18.f), card.bottom - p.dp(18.f));
+    p.round(box, p.dp(10.f), theme::backgroundDeep);
+    p.roundBorder(box, p.dp(10.f), theme::stroke());
     p.pushClip(box);
     if (c.logLines.empty()) {
-        p.text(L"Пока пусто", Font::Mono,
-               D2D1::RectF(box.left + p.dp(12.f), box.top + p.dp(10.f), box.right, box.top + p.dp(28.f)),
-               theme::textMuted, Align::Left, VAlign::Middle);
+        const float cy = (box.top + box.bottom) / 2.f;
+        p.text(glyph::terminal, Font::Icon,
+               D2D1::RectF(box.left, cy - p.dp(43.f), box.right, cy - p.dp(10.f)),
+               theme::textMuted, Align::Center, VAlign::Middle);
+        p.text(L"Здесь появятся события подключения", Font::BodyMedium,
+               D2D1::RectF(box.left + p.dp(20.f), cy, box.right - p.dp(20.f), cy + p.dp(26.f)),
+               theme::textMuted, Align::Center, VAlign::Middle);
     } else {
-        float ly = box.top + p.dp(8.f);
+        float ly = box.top + p.dp(12.f);
         for (const std::wstring& line : c.logLines) {
-            if (ly > box.bottom - p.dp(14.f)) break;
+            if (ly + p.dp(18.f) > box.bottom - p.dp(10.f)) break;
             D2D1_COLOR_F color = theme::textSecond;
             if (line.find(L"FATAL") != std::wstring::npos || line.find(L"ERROR") != std::wstring::npos) {
                 color = theme::danger;
@@ -148,50 +179,38 @@ float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float wid
                 color = theme::warning;
             }
             p.text(line, Font::Mono,
-                   D2D1::RectF(box.left + p.dp(12.f), ly, box.right - p.dp(10.f), ly + p.dp(16.f)),
+                   D2D1::RectF(box.left + p.dp(14.f), ly, box.right - p.dp(14.f), ly + p.dp(18.f)),
                    color, Align::Left, VAlign::Middle);
-            ly += p.dp(16.f);
+            ly += p.dp(18.f);
         }
     }
     p.popClip();
-    return card.bottom + p.dp(28.f);
+    return card.bottom + p.dp(30.f);
 }
 
 float SettingsView::drawFooter(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
-    const float cx = list.left + width / 2.f;
-    const D2D1_POINT_2F disc = D2D1::Point2F(cx, y + p.dp(28.f));
-    const float radius = p.dp(28.f);
-
-    p.glow(disc, radius * 2.4f, theme::accent, 0.22f);
-    p.circleGradient(disc, radius, D2D1::ColorF(0x241F36), D2D1::ColorF(0x07060C));
-    for (int i = 0; i < 4; i++) {
-        p.ring(disc, radius * (0.56f + i * 0.10f), D2D1::ColorF(0xFFFFFF, i % 2 ? 0.05f : 0.08f), 0.8f);
+    const float right = list.left + width;
+    w::divider(c.ui, D2D1::RectF(list.left, y, right, y));
+    const D2D1_POINT_2F disc = D2D1::Point2F(list.left + p.dp(26.f), y + p.dp(50.f));
+    const float radius = p.dp(24.f);
+    p.circleGradient(disc, radius, theme::surfaceHover, theme::backgroundDeep);
+    for (int i = 0; i < 4; ++i) {
+        p.ring(disc, radius * (0.54f + i * 0.11f), w::alpha(theme::textSecond, i % 2 ? 0.08f : 0.14f), p.dp(0.7f));
     }
-    p.ring(disc, radius - 0.75f, D2D1::ColorF(0xFFFFFF, 0.12f), 1.f);
-    p.circleGradient(disc, radius * 0.40f, theme::accentWarm, theme::accentDeep);
-    p.circle(disc, radius * 0.09f, theme::background);
-
-    p.text(L"VINYL", Font::TitleLarge,
-           D2D1::RectF(list.left, y + p.dp(66.f), list.left + width, y + p.dp(90.f)),
-           theme::textSecond, Align::Center, VAlign::Middle);
-    p.text(text::wide(std::string("версия ") + install::kVersion), Font::BodyMedium,
-           D2D1::RectF(list.left, y + p.dp(90.f), list.left + width, y + p.dp(110.f)),
-           theme::textMuted, Align::Center, VAlign::Middle);
-
-    const std::wstring dev = L"Developer  claustrophobDev";
-    const float devWidth = p.measure(dev, Font::LabelMedium, width).width + p.dp(40.f);
-    D2D1_RECT_F devRect = D2D1::RectF(cx - devWidth / 2, y + p.dp(122.f), cx + devWidth / 2, y + p.dp(160.f));
-    const bool hot = c.ui.isHot(ActGithub);
-    if (hot) p.shadow(devRect, p.dp(19.f), p.dp(12.f), 0.35f, p.dp(3.f));
-    p.roundGradient(devRect, p.dp(19.f),
-                    hot ? w::alpha(theme::accent, 0.22f) : theme::surfaceHigh,
-                    hot ? w::alpha(theme::accentDeep, 0.08f) : theme::surface, Grad::Vertical);
-    p.roundBorderGradient(devRect, p.dp(19.f),
-                          hot ? w::alpha(theme::accentBright, 0.5f) : theme::sheen(),
-                          w::alpha(theme::sheen(), 0.02f), 1.f, Grad::Vertical);
-    p.text(dev, Font::LabelMedium, devRect, theme::accentBright, Align::Center, VAlign::Middle);
-    c.ui.zone(devRect, ActGithub);
-
-    return devRect.bottom;
+    p.arc(disc, radius * 0.87f, -120.f, 70.f, w::alpha(theme::accentBright, 0.45f), p.dp(1.f));
+    p.circleGradient(disc, radius * 0.33f, theme::accentBright, theme::accentDeep);
+    p.circle(disc, radius * 0.08f, theme::backgroundDeep);
+    p.text(L"Vinyl " + text::wide(install::kVersion), Font::TitleMedium,
+           D2D1::RectF(list.left + p.dp(68.f), y + p.dp(24.f), right - p.dp(274.f), y + p.dp(50.f)),
+           theme::textSecond, Align::Left, VAlign::Middle);
+    const bool hasUpdate = !c.updateVersion.empty();
+    p.text(hasUpdate ? L"Вышла версия " + c.updateVersion : L"VPN для Windows", Font::BodyMedium,
+           D2D1::RectF(list.left + p.dp(68.f), y + p.dp(52.f), right - p.dp(274.f), y + p.dp(74.f)),
+           hasUpdate ? theme::accentBright : theme::textMuted, Align::Left, VAlign::Middle);
+    // пока обновления нет, на этом месте живет ссылка на разработчика
+    w::secondaryButton(c.ui, D2D1::RectF(right - p.dp(264.f), y + p.dp(28.f), right, y + p.dp(72.f)),
+                       hasUpdate ? L"Скачать обновление" : L"Разработчик · claustrophobDev", nullptr,
+                       hasUpdate ? ActUpdate : ActGithub);
+    return y + p.dp(90.f);
 }

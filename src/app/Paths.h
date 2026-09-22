@@ -14,7 +14,10 @@ std::wstring stateFile();    // сохраненные серверы и нас�
 std::wstring logFile();      // лог приложения
 std::wstring coreLogFile();  // лог ядра
 std::wstring configFile();   // сгенерированный конфиг для sing-box
-std::wstring coreDir();      // папка core, рядом с sing-box лежит wintun.dll
+std::wstring coreDir();
+// заранее скачанные наборы правил рядом с программой: без них ядро не стартует,
+// когда гитхаб недоступен
+std::wstring geoDir();      // папка core, рядом с sing-box лежит wintun.dll
 std::wstring coreExe();      // sing-box.exe
 
 void ensureDataDir();

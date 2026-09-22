@@ -27,7 +27,15 @@ struct ViewContext {
     const std::wstring& vpnError;
     const std::wstring& appSearch;
     const std::wstring& serverSearch;
+    // пусто, если на гитхабе нет версии новее нашей
+    const std::wstring& updateVersion;
+    // ответ на "откуда меня видно": адрес и страна, либо пусто пока не спрашивали
+    const std::wstring& whereAmI;
+    // на автовыборе — имя сервера, который ядро держит прямо сейчас
+    const std::wstring& activeServer;
     const TrafficStats& stats;
+    // живые соединения, снимок обновляется раз в секунду
+    const std::vector<LiveConnection>& connections;
 
     const Server* server;        // выбранный или лучший по пингу, бывает и пусто
     D2D1_RECT_F* editRect;       // сюда экран кладет место под системное поле ввода
@@ -35,6 +43,9 @@ struct ViewContext {
     VpnState vpn;
     bool pinging;
     bool needReconnect;
+    // не дали прав администратора: предлагаем режим, которому они не нужны
+    bool proxyHint;
+    bool checkingWhere;
     bool autostart;
     bool editingAdd;
     bool editingDomain;
@@ -46,6 +57,8 @@ struct ViewContext {
     float glow;
     float discHover;
     bool appsLoading;
+    float pointerX = 0.f;
+    float pointerY = 0.f;
 };
 
 inline std::wstring statusText(VpnState vpn) {

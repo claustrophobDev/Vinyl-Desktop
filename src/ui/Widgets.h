@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 #include "ui/Painter.h"
 
@@ -17,6 +18,11 @@ struct Ui {
     int hot = -1;        // под мышкой
     int pressed = -1;    // зажата кнопка мыши
     float offsetY = 0.f; // сдвиг прокрутки, чтобы зоны считались по экрану
+    bool needsFrame = false;
+
+    bool animate(float dt, bool enabled);
+    float hoverAmount(int id) const;
+    float transition(int id, float target);
 
     void reset() { zones.clear(); }
     void zone(D2D1_RECT_F r, int id);
@@ -24,6 +30,11 @@ struct Ui {
     bool isPressed(int id) const { return pressed == id && id >= 0; }
     // последняя подходящая зона выигрывает: то что нарисовано позже, лежит сверху
     int hitTest(float x, float y) const;
+private:
+    std::unordered_map<int, float> hover_;
+    std::unordered_map<int, float> values_;
+    float dt_ = 0.f;
+    bool animations_ = true;
 };
 
 // иконки из системного шрифта Segoe MDL2 Assets
@@ -58,14 +69,16 @@ inline const wchar_t* minimize   = L"\xE921";
 inline const wchar_t* maximize   = L"\xE922";
 inline const wchar_t* restore    = L"\xE923";
 inline const wchar_t* stopwatch  = L"\xE916";
+inline const wchar_t* star       = L"\xE734";
+inline const wchar_t* starFill   = L"\xE735";
 } // namespace glyph
 
 namespace w {
 
 // размеры как в мобильной верстке
-const float kCardRadius = 22.f;
-const float kRowRadius = 18.f;
-const float kButtonRadius = 16.f;
+const float kCardRadius = 20.f;
+const float kRowRadius = 15.f;
+const float kButtonRadius = 26.f;
 const float kButtonHeight = 54.f;
 const float kFieldHeight = 48.f;
 const float kAvatar = 44.f;

@@ -2,8 +2,12 @@
 #include "ui/Theme.h"
 
 #include "app/Autostart.h"
+#include "app/Elevation.h"
 #include "app/Log.h"
+#include "app/SystemProxy.h"
 #include "app/Paths.h"
+#include "app/Install.h"
+#include "core/LinkParser.h"
 #include "core/Text.h"
 #include "ui/Format.h"
 
@@ -39,12 +43,19 @@ static const UINT WM_VINYL_LOG = WM_APP + 7;
 static const UINT WM_TASKBAR_CREATED = RegisterWindowMessageW(L"TaskbarCreated");
 static const UINT kTrayId = 1;
 static const UINT kTickTimer = 1;
+static const UINT kReconnectTimer = 2;
+static const UINT kSubTimer = 3;
+// раз в полчаса смотрим, не протухли ли подписки
+static const UINT kSubInterval = 30 * 60 * 1000;
+// сколько серверов отдаем ядру на автовыборе: больше — лишние замеры каждые три минуты
+static const size_t kAutoGroupSize = 16;
 
 struct NavItem { const wchar_t* title; const wchar_t* icon; };
-static const NavItem kNav[4] = {
-    { L"Главная",   glyph::play },
+static const NavItem kNav[kTabCount] = {
+    { L"Соединение", glyph::play },
     { L"Серверы",   glyph::list },
     { L"Маршруты",  glyph::routes },
+    { L"Трафик",    glyph::bolt },
     { L"Настройки", glyph::settings },
 };
 
@@ -65,7 +76,7 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
 
     // рамку рисуем сами, но окно обычное, чтобы остались тень, скругления и привязка к краям
     hwnd_ = CreateWindowExW(0, kClassName, L"Vinyl", WS_OVERLAPPEDWINDOW,
-                            CW_USEDEFAULT, CW_USEDEFAULT, 1120, 760,
+                            CW_USEDEFAULT, CW_USEDEFAULT, 1200, 820,
                             nullptr, nullptr, inst, this);
     if (!hwnd_) return false;
 
@@ -85,6 +96,7 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
 
     model_.load();
     refreshCache();
+    cachedAutostart_ = autostart::enabled();
     HWND target = hwnd_;
     model_.onChanged([target] { PostMessageW(target, WM_VINYL_MODEL, 0, 0); });
     model_.onMessage([this, target](const std::string& message) {
@@ -100,12 +112,36 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
 
     AppState state = model_.state();
     if (autoConnect && state.settings.autoConnect && !state.servers.empty()) toggleVpn();
+
+    // Список серверов у панели живет своей жизнью, а пинги за ночь устаревают.
+    // Подтягиваем и то и другое сами, иначе автовыбор берет первый попавшийся сервер.
+    model_.refreshStale();
+    model_.pingAll();
+    model_.checkUpdate();
+    SetTimer(hwnd_, kSubTimer, kSubInterval, nullptr);
     return true;
 }
 
 void MainWindow::show(int cmdShow) {
     ShowWindow(hwnd_, cmdShow);
     UpdateWindow(hwnd_);
+}
+
+void MainWindow::refreshActiveServer() {
+    // Ядро отдает тег участника, а тег у нас — это id сервера. Переводим в имя,
+    // чтобы человек видел, куда его сейчас ведет автовыбор.
+    const std::string id = stats_.activeMember();
+    if (id.empty() || id == LinkParser::kProxyTag) {
+        cachedActive_.clear();
+        return;
+    }
+    Server found;
+    cachedActive_ = model_.findServer(id, found) ? text::wide(found.name) : std::wstring();
+}
+
+void MainWindow::startConnect() {
+    if (vpnBusy_ || vpn_ == VpnState::Running || vpn_ == VpnState::Starting) return;
+    toggleVpn();
 }
 
 void MainWindow::updateDpi() {
@@ -121,25 +157,31 @@ void MainWindow::refreshCache() {
     cachedRefreshing_ = model_.refreshing();
     cachedPinging_ = model_.pinging();
     hasCachedServer_ = model_.pickServer(cachedServer_);
-    // это лазит в реестр, каждый кадр туда ходить незачем
-    cachedAutostart_ = autostart::enabled();
+    cachedUpdate_ = text::wide(model_.updateVersion());
+    cachedWhere_ = text::wide(model_.whereAmI());
+    cachedCheckingWhere_ = model_.checkingWhere();
+    // автозапуск тут не трогаем: это запрос к планировщику задач по com, а refreshCache
+    // зовется на каждое изменение модели — во время пинга это десятки раз в секунду
 }
 
 ViewContext MainWindow::makeContext() {
     return ViewContext{
         painter_, ui_,
-        cached_, cachedPings_, cachedRefreshing_, apps_, logLines_, vpnError_, appSearch_, serverSearch_, stats_,
+        cached_, cachedPings_, cachedRefreshing_, apps_, logLines_, vpnError_, appSearch_, serverSearch_,
+        cachedUpdate_, cachedWhere_, cachedActive_, stats_, cachedConnections_,
         (vpn_ == VpnState::Running || vpn_ == VpnState::Stopping) && !connectedServer_.id.empty() ?
             &connectedServer_ : hasCachedServer_ ? &cachedServer_ : nullptr,
         &editRect_,
         vpn_,
         cachedPinging_,
         model_.needReconnect(),
+        proxyHint_,
+        cachedCheckingWhere_,
         cachedAutostart_,
         editTarget_ == EditTarget::Add,
         editTarget_ == EditTarget::Domain,
         editAction_, editValue_, editState_,
-        scroll(), angle_, glow_, discHover_, appsLoading_
+        scroll(), angle_, glow_, discHover_, appsLoading_, pointerX_, pointerY_
     };
 }
 
@@ -235,8 +277,8 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
 
     case WM_GETMINMAXINFO: {
         auto mm = reinterpret_cast<MINMAXINFO*>(l);
-        mm->ptMinTrackSize.x = (LONG)painter_.dp(940);
-        mm->ptMinTrackSize.y = (LONG)painter_.dp(660);
+        mm->ptMinTrackSize.x = (LONG)painter_.dp(1000);
+        mm->ptMinTrackSize.y = (LONG)painter_.dp(720);
         return 0;
     }
 
@@ -277,6 +319,18 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
     // Таймер больше не двигает анимации: он только будит окно на редкие вещи вроде
     // счетчиков скорости и всплывающего сообщения. Кадры гонит render().
     case WM_TIMER: {
+        if (w == kSubTimer) {
+            model_.refreshStale();
+            return 0;
+        }
+        if (w == kReconnectTimer) {
+            KillTimer(hwnd_, kReconnectTimer);
+            if (!wantConnected_ || destroying_) return 0;
+            // ядро сейчас занято (например, поднимает защиту) — подождем и попробуем снова
+            if (vpnBusy_) scheduleReconnect(1000);
+            else runVpn(true);
+            return 0;
+        }
         if (w != kTickTimer) return 0;
         const ULONGLONG now = GetTickCount64();
         bool needRedraw = false;
@@ -287,8 +341,11 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
                 needRedraw = true;
             }
         }
-        if (tab_ == Tab::Home && vpn_ == VpnState::Running && now - lastStatsFrame_ >= 1000) {
+        if ((tab_ == Tab::Home || tab_ == Tab::Connections) && vpn_ == VpnState::Running &&
+            now - lastStatsFrame_ >= 1000) {
             lastStatsFrame_ = now;
+            if (tab_ == Tab::Connections) cachedConnections_ = stats_.connections();
+            refreshActiveServer();
             needRedraw = true;
         }
         {
@@ -359,6 +416,14 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         break;
 
     case WM_MOUSEMOVE: {
+        if (tab_ == Tab::Home) {
+            const auto area = contentArea(painter_.size());
+            targetPointerX_ = std::clamp((float(GET_X_LPARAM(l)) - (area.left + area.right) * .5f) /
+                                        std::max(painter_.dp(1.f), (area.right - area.left) * .5f), -1.f, 1.f);
+            targetPointerY_ = std::clamp((float(GET_Y_LPARAM(l)) - (area.top + area.bottom) * .5f) /
+                                        std::max(painter_.dp(1.f), (area.bottom - area.top) * .5f), -1.f, 1.f);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
         if (!tracking_) {
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd_, 0 };
             TrackMouseEvent(&tme);
@@ -376,6 +441,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
     }
 
     case WM_MOUSELEAVE: {
+        targetPointerX_ = targetPointerY_ = 0.f;
         tracking_ = false;
         wheelCursor_.x = -1;
         ui_.hot = ActNone;
@@ -490,6 +556,16 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         case 101: toggleVpn(); break;
         case 102: setTab(Tab::Servers); ShowWindow(hwnd_, SW_SHOW); SetForegroundWindow(hwnd_); break;
         case 103: DestroyWindow(hwnd_); break;
+        default: {
+            const size_t index = (size_t)(LOWORD(w) - 200);
+            if (LOWORD(w) < 200 || index >= trayServers_.size()) break;
+            model_.select(trayServers_[index]);
+            refreshCache();
+            // Если туннель уже работает, применяем сразу: иначе человек сменит сервер
+            // в трее и не поймет, почему ничего не изменилось.
+            if (vpn_ == VpnState::Running && !vpnBusy_) runVpn(true);
+            break;
+        }
         }
         return 0;
     }
@@ -498,15 +574,48 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         ShowWindow(hwnd_, SW_HIDE);  // закрытие прячет в трей, выход через меню трея
         return 0;
 
+    case WM_QUERYENDSESSION:
+        return TRUE;
+
+    case WM_ENDSESSION:
+        // Винда закрывает сеанс и просто прибьет нас следом. Ядро надо погасить самим:
+        // после TerminateProcess в системе остается живой сетевой адаптер, и при
+        // следующем входе туннель уже не поднимется.
+        if (w) {
+            cancelReconnect();
+            if (vpnWorker_.joinable()) vpnWorker_.join();
+            vpnBusy_ = false;
+            stats_.stop();
+            core_.stop();
+        }
+        return 0;
+
+    case WM_POWERBROADCAST:
+        // После сна туннель обычно формально жив, но трафик через него уже не идет:
+        // маршруты и интерфейсы в системе успели смениться. Проще поднять заново.
+        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
+            if (wantConnected_ && !destroying_) {
+                applog::line("вернулись из сна, переподключаемся");
+                reconnectTry_ = 0;
+                scheduleReconnect(3000);
+            }
+        }
+        return TRUE;
+
     case WM_DESTROY:
         destroying_ = true;
+        wantConnected_ = false;
+        cancelReconnect();
         // сначала фоновые задачи: они дергают окно, и доработать после его смерти им нельзя
         if (vpnWorker_.joinable()) vpnWorker_.join();
         if (appsWorker_.joinable()) appsWorker_.join();
         model_.stop();
         stats_.stop();
         core_.stop();
+        // ядро снимает системный прокси само, но если его прибили — подчистим
+        sysproxy::clearIfOurs();
         KillTimer(hwnd_, kTickTimer);
+        KillTimer(hwnd_, kSubTimer);
         removeTray();
         painter_.discard();
         PostQuitMessage(0);
@@ -519,13 +628,13 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
 // --- отрисовка ---
 
 D2D1_RECT_F MainWindow::contentArea(D2D1_SIZE_F size) const {
-    return D2D1::RectF(sidebarW() + painter_.dp(28.f), titleBarH() + painter_.dp(14.f),
-                       size.width - painter_.dp(28.f), size.height - painter_.dp(18.f));
+    return D2D1::RectF(sidebarW() + painter_.dp(32.f), titleBarH() + painter_.dp(34.f),
+                       size.width - painter_.dp(32.f), size.height - painter_.dp(28.f));
 }
 
 void MainWindow::setScroll(float value) {
     D2D1_RECT_F area = contentArea(painter_.size());
-    float view = area.bottom - area.top - painter_.dp(tab_ == Tab::Servers ? 122.f : 62.f);
+    float view = area.bottom - area.top - painter_.dp(tab_ == Tab::Servers ? 170.f : 62.f);
     float maxScroll = contentHeight_ - view;
     if (maxScroll < 0) maxScroll = 0;
     if (value < 0) value = 0;
@@ -556,10 +665,10 @@ bool MainWindow::animate() {
 
     const bool running = vpn_ == VpnState::Running;
     const bool starting = vpn_ == VpnState::Starting;
-    bool moving = false;
+    bool moving = ui_.animate(dt, animations_);
 
     if (animations_ && tab_ == Tab::Home && (running || starting)) {
-        angle_ = std::fmod(angle_ + dt * (starting ? 250.f : 69.f), 360.f);
+        angle_ = std::fmod(angle_ + dt * (starting ? 90.f : 24.f), 360.f);
         moving = true;
     }
 
@@ -577,9 +686,11 @@ bool MainWindow::animate() {
     approach(glow_, running ? 1.f : starting ? 0.6f : 0.f, 6.f, 0.002f);
     approach(navPosition_, float(tab_), 18.f, 0.001f);
     approach(discHover_, ui_.hot == ActConnect ? 1.f : 0.f, 16.f, 0.002f);
+    approach(pointerX_, animations_ ? targetPointerX_ : 0.f, 8.f, .001f);
+    approach(pointerY_, animations_ ? targetPointerY_ : 0.f, 8.f, .001f);
     // помедленнее, чем было: иначе щелчок колеса успевает доехать до следующего и прокрутка идет ступеньками
     approach(scroll_[(int)tab_], scrollTarget_[(int)tab_], 17.f, 0.15f);
-    approach(tabFade_, 1.f, 21.f, 0.004f);
+    approach(tabFade_, 1.f, 12.f, 0.004f);
 
     bool hasToast = false;
     {
@@ -596,7 +707,7 @@ void MainWindow::updateTimer() {
     // потому что WM_TIMER выше 64 кадров не умеет и его вытесняет колесико мыши.
     UINT interval = 0;
     if (!destroying_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
-        if (tab_ == Tab::Home && vpn_ == VpnState::Running) interval = 1000;
+        if ((tab_ == Tab::Home || tab_ == Tab::Connections) && vpn_ == VpnState::Running) interval = 1000;
         if (editTarget_ != EditTarget::None) interval = 100;   // мигание каретки
         std::lock_guard<std::mutex> lock(toastMutex_);
         if (!toast_.empty()) interval = 100;
@@ -623,11 +734,11 @@ void MainWindow::render() {
     // Фон не заливка одним цветом: к низу он чуть светлее, а по углам разлито свечение.
     // Из-за этого окно выглядит объемным, а не листом бумаги.
     painter_.roundGradient(D2D1::RectF(0, 0, size.width, size.height), 0.f,
-                           theme::background, D2D1::ColorF(0x0D0B18), Grad::Vertical);
+                           theme::background, theme::heroBottom, Grad::Vertical);
     painter_.glow(D2D1::Point2F(size.width * 0.42f, -size.height * 0.12f), size.width * 0.62f,
-                  theme::accentCool, 0.16f);
+                  theme::accentCool, 0.07f);
     painter_.glow(D2D1::Point2F(size.width * 1.02f, size.height * 1.05f), size.width * 0.55f,
-                  theme::accentWarm, 0.11f);
+                  theme::accentWarm, 0.035f);
 
     drawSidebar(size);
 
@@ -646,6 +757,7 @@ void MainWindow::render() {
     case Tab::Home:     contentHeight_ = homeView_.draw(context, area); break;
     case Tab::Servers:  contentHeight_ = serversView_.draw(context, area); break;
     case Tab::Routes:   contentHeight_ = routesView_.draw(context, area); break;
+    case Tab::Connections: contentHeight_ = connectionsView_.draw(context, area); break;
     case Tab::Settings: contentHeight_ = settingsView_.draw(context, area); break;
     }
     if (switching) painter_.popOpacity();
@@ -674,7 +786,7 @@ void MainWindow::render() {
     const float oldScroll = scroll();
     setScroll(scrollTarget_[(int)tab_]);
     // Удаление последней строки не должно оставлять экран за концом списка.
-    float viewport = area.bottom - area.top - painter_.dp(tab_ == Tab::Servers ? 122.f : 62.f);
+    float viewport = area.bottom - area.top - painter_.dp(tab_ == Tab::Servers ? 170.f : 62.f);
     scroll_[(int)tab_] = std::clamp(scroll(), 0.f, std::max(0.f, contentHeight_ - viewport));
     if (scroll() != oldScroll) InvalidateRect(hwnd_, nullptr, FALSE);
 
@@ -694,7 +806,7 @@ void MainWindow::render() {
         painter_.discard();
         painter_.create(hwnd_, dpi_);
         InvalidateRect(hwnd_, nullptr, FALSE);
-    } else if (moving && IsWindowVisible(hwnd_)) {
+    } else if ((moving || ui_.needsFrame) && IsWindowVisible(hwnd_)) {
         // Пока что-то движется, сразу просим следующий кадр. EndDraw ждет развертку,
         // так что цикл сам держит частоту монитора и не крутится вхолостую.
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -705,6 +817,9 @@ void MainWindow::render() {
 void MainWindow::drawChrome(D2D1_SIZE_F size) {
     Painter& p = painter_;
     const float bar = titleBarH();
+    p.text(L"VINYL  /  DESKTOP", Font::LabelSmall,
+           D2D1::RectF(sidebarW() + p.dp(32.f), 0, size.width - p.dp(170.f), bar),
+           w::alpha(theme::textMuted, .7f), Align::Left, VAlign::Middle);
     const float w = p.dp(46.f);
     const bool zoomed = IsZoomed(hwnd_) != FALSE;
 
@@ -737,89 +852,50 @@ void MainWindow::drawChrome(D2D1_SIZE_F size) {
 }
 
 void MainWindow::drawSidebar(D2D1_SIZE_F size) {
-    const float width = sidebarW();
     Painter& p = painter_;
-
-    // Панель темнее рабочей области и отделена не линией, а мягким переходом.
+    const float width = sidebarW();
     p.rect(D2D1::RectF(0, 0, width, size.height), theme::sidebar);
-    p.glow(D2D1::Point2F(width * 0.4f, p.dp(30.f)), width * 1.5f, theme::accent, 0.10f);
-    p.rect(D2D1::RectF(width - 1.f, 0, width, size.height), theme::stroke());
-
-    // логотип: пластинка с дыркой и подпись вразрядку
-    const float markSize = p.dp(15.f);
-    const D2D1_POINT_2F mark = D2D1::Point2F(p.dp(32.f), titleBarH() / 2.f);
-    p.glow(mark, markSize * 3.2f, theme::accent, 0.35f);
-    p.circleGradient(mark, markSize, theme::accentWarm, theme::accentDeep);
-    p.ring(mark, markSize - 0.5f, w::alpha(D2D1::ColorF(0xFFFFFF), 0.30f));
-    p.circle(mark, markSize * 0.26f, theme::sidebar);
-    p.text(L"VINYL", Font::TitleLarge,
-           D2D1::RectF(p.dp(56.f), 0, width, titleBarH()),
+    p.line(D2D1::Point2F(width, 0), D2D1::Point2F(width, size.height), theme::stroke());
+    const auto mark = D2D1::Point2F(p.dp(43.f), p.dp(64.f));
+    p.circleGradient(mark, p.dp(19.f), theme::accentBright, theme::primary);
+    p.circle(mark, p.dp(14.f), theme::sidebar);
+    p.ring(mark, p.dp(10.5f), w::alpha(theme::accent, .65f), p.dp(.8f));
+    p.circle(mark, p.dp(3.3f), theme::accent);
+    p.text(L"vinyl", Font::Headline, D2D1::RectF(p.dp(73.f), p.dp(39.f), width - p.dp(20.f), p.dp(80.f)),
            theme::text, Align::Left, VAlign::Middle);
+    p.text(L"PRIVATE NETWORK", Font::LabelSmall,
+           D2D1::RectF(p.dp(26.f), p.dp(100.f), width - p.dp(16.f), p.dp(120.f)), theme::textMuted);
 
-    // пункты меню
-    const float top = titleBarH() + p.dp(26.f);
-    const float step = p.dp(50.f);
-    const float rowH = p.dp(44.f);
-    const float left = p.dp(12.f);
-    const float right = width - p.dp(14.f);
-
-    D2D1_RECT_F selection = D2D1::RectF(left, top + navPosition_ * step, right,
-                                        top + navPosition_ * step + rowH);
-    const float selRadius = p.dp(14.f);
-    p.glow(D2D1::Point2F((selection.left + selection.right) / 2.f, (selection.top + selection.bottom) / 2.f),
-           (selection.right - selection.left) * 0.75f, theme::accent, 0.18f);
-    p.roundGradient(selection, selRadius, w::alpha(theme::accent, 0.30f),
-                    w::alpha(theme::accentDeep, 0.10f), Grad::Horizontal);
-    p.roundBorderGradient(selection, selRadius, w::alpha(theme::accentBright, 0.45f),
-                          w::alpha(theme::accent, 0.10f), 1.f, Grad::Vertical);
-    // язычок у самого края панели ездит вместе с выделением
-    p.roundGradient(D2D1::RectF(0.f, selection.top + p.dp(11.f), p.dp(3.f), selection.bottom - p.dp(11.f)),
-                    p.dp(1.5f), theme::accentBright, theme::accent, Grad::Vertical);
-
-    for (int i = 0; i < 4; i++) {
-        D2D1_RECT_F r = D2D1::RectF(left, top + i * step, right, top + i * step + rowH);
+    const float top = p.dp(150.f), step = p.dp(54.f), rowH = p.dp(44.f);
+    const float left = p.dp(16.f), right = width - p.dp(16.f);
+    const auto selection = D2D1::RectF(left, top + navPosition_ * step, right, top + navPosition_ * step + rowH);
+    p.roundGradient(selection, p.dp(12.f), theme::surfaceHigh, theme::surfaceTop, Grad::Diagonal);
+    p.roundBorder(selection, p.dp(12.f), w::alpha(theme::accentBright, .12f));
+    for (int i = 0; i < kTabCount; ++i) {
+        const auto r = D2D1::RectF(left, top + i * step, right, top + i * step + rowH);
         const int id = ActNavBase + i;
-        const bool selected = (int)tab_ == i;
-
-        if (!selected && ui_.hot == id) {
-            p.round(r, selRadius, theme::hover());
-        }
-        p.text(kNav[i].icon, Font::Icon,
-               D2D1::RectF(r.left + p.dp(14.f), r.top, r.left + p.dp(44.f), r.bottom),
-               selected ? theme::accentBright : theme::textMuted, Align::Center, VAlign::Middle);
-        p.text(kNav[i].title, Font::TitleMedium,
-               D2D1::RectF(r.left + p.dp(50.f), r.top, r.right, r.bottom),
+        const bool selected = int(tab_) == i;
+        if (!selected) p.round(r, p.dp(12.f), w::alpha(theme::text, ui_.hoverAmount(id) * .045f));
+        p.text(kNav[i].icon, Font::Icon, D2D1::RectF(r.left + p.dp(14.f), r.top, r.left + p.dp(36.f), r.bottom),
+               selected ? theme::accent : theme::textMuted, Align::Center, VAlign::Middle);
+        p.text(kNav[i].title, Font::BodyLarge, D2D1::RectF(r.left + p.dp(49.f), r.top, r.right - p.dp(15.f), r.bottom),
                selected ? theme::text : theme::textSecond, Align::Left, VAlign::Middle);
+        if (selected) p.circle(D2D1::Point2F(r.right - p.dp(12.f), (r.top + r.bottom) * .5f), p.dp(2.5f), theme::accent);
         ui_.zone(r, id);
     }
 
-    // Карточка состояния внизу вместо двух строчек текста: точка, надпись и автор.
-    D2D1_COLOR_F dot = theme::textMuted;
-    std::wstring hint = L"нажмите, чтобы включить";
-    if (vpn_ == VpnState::Running)      { dot = theme::success;  hint = L"трафик идет через VPN"; }
-    else if (vpn_ == VpnState::Starting) { dot = theme::warning; hint = L"поднимаем туннель"; }
-    else if (vpn_ == VpnState::Stopping) { dot = theme::warning; hint = L"закрываем туннель"; }
-    else if (vpn_ == VpnState::Error)    { dot = theme::danger;  hint = L"смотрите журнал ядра"; }
-
-    D2D1_RECT_F status = D2D1::RectF(left, size.height - p.dp(96.f), right, size.height - p.dp(38.f));
-    w::surface(p, status, p.dp(15.f), theme::surfaceTop, theme::surface, theme::sheen(), p.dp(12.f), 0.35f);
-    const D2D1_POINT_2F at = D2D1::Point2F(status.left + p.dp(17.f), status.top + p.dp(19.f));
-    p.glow(at, p.dp(11.f), dot, 0.75f);
-    p.circle(at, p.dp(4.f), dot);
-    p.text(statusText(vpn_), Font::LabelLarge,
-           D2D1::RectF(status.left + p.dp(29.f), status.top + p.dp(9.f), status.right - p.dp(8.f),
-                       status.top + p.dp(29.f)),
-           theme::text, Align::Left, VAlign::Middle);
-    p.text(hint, Font::BodyMedium,
-           D2D1::RectF(status.left + p.dp(17.f), status.top + p.dp(29.f), status.right - p.dp(8.f),
-                       status.bottom - p.dp(6.f)),
-           theme::textMuted, Align::Left, VAlign::Middle);
-
-    p.text(L"claustrophobDev", Font::LabelMedium,
-           D2D1::RectF(left + p.dp(5.f), size.height - p.dp(30.f), right, size.height - p.dp(12.f)),
-           w::alpha(theme::textMuted, 0.65f), Align::Left, VAlign::Middle);
+    const auto status = D2D1::RectF(p.dp(24.f), size.height - p.dp(142.f), width - p.dp(24.f), size.height - p.dp(69.f));
+    p.line(D2D1::Point2F(status.left, status.top - p.dp(16.f)), D2D1::Point2F(status.right, status.top - p.dp(16.f)), theme::stroke());
+    const auto color = statusColor(vpn_);
+    p.circle(D2D1::Point2F(status.left + p.dp(4.f), status.top + p.dp(14.f)), p.dp(3.f), color);
+    p.text(vpn_ == VpnState::Error ? L"Ошибка соединения" : statusText(vpn_), Font::LabelMedium,
+           D2D1::RectF(status.left + p.dp(16.f), status.top + p.dp(3.f), status.right, status.top + p.dp(25.f)),
+           color, Align::Left, VAlign::Middle);
+    p.text(vpn_ == VpnState::Running ? L"Туннель активен" : L"На вашей частоте.", Font::BodyMedium,
+           D2D1::RectF(status.left, status.top + p.dp(33.f), status.right, status.top + p.dp(54.f)), theme::textMuted);
+    p.text("DESKTOP  /  " + std::string(install::kVersion), Font::LabelSmall,
+           D2D1::RectF(p.dp(24.f), size.height - p.dp(40.f), width - p.dp(20.f), size.height - p.dp(20.f)), theme::textMuted);
 }
-
 void MainWindow::drawToast(D2D1_SIZE_F size) {
     if (toastFade_ <= 0.004f || toastShown_.empty()) return;
     Painter& p = painter_;
@@ -872,20 +948,58 @@ void MainWindow::runVpn(bool connect) {
         return;
     }
     AppState state = model_.state();
+    // Туннель без прав администратора не поднять: свой сетевой адаптер создать не дадут.
+    // Просим права здесь, а не при запуске, чтобы окно открывалось без лишнего UAC.
+    if (connect && state.settings.transport == Transport::Tunnel && !elevation::isElevated()) {
+        // Права уже просили и не получили (отказ в UAC, отключенный UAC, не админ):
+        // второй раз спрашивать бессмысленно, лучше показать выход.
+        if (!elevation::relaunched()) {
+            say("Нужны права администратора, перезапускаю");
+            if (elevation::relaunch(L"--connect")) {
+                // новый экземпляр уже ждет, пока мы освободим место
+                DestroyWindow(hwnd_);
+                return;
+            }
+        }
+        vpn_ = VpnState::Error;
+        vpnError_ = L"Без прав администратора туннель не поднять";
+        proxyHint_ = true;
+        wantConnected_ = false;
+        updateTrayTip();
+        updateTimer();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    proxyHint_ = false;
     if (connect) {
         connectedServer_ = server;
         model_.setNeedReconnect(false);
+    } else {
+        // отключил человек — обрыв больше не повод что-то поднимать
+        wantConnected_ = false;
+        wasRunning_ = false;
+        reconnectTry_ = 0;
     }
+
+    cancelReconnect();
+    if (connect) wantConnected_ = true;
+    blocking_ = false;
     vpnBusy_ = true;
     vpn_ = connect ? VpnState::Starting : VpnState::Stopping;
     vpnError_.clear();
     updateTrayTip();
     updateTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
-    vpnWorker_ = std::thread([this, connect, server, routing = state.routing, settings = state.settings] {
+    // На автовыборе отдаем ядру целую группу: дальше оно само меряет задержку и держит
+    // лучший сервер, а если тот отвалится — переключится без нашего участия.
+    std::vector<Server> group;
+    if (connect) group = model_.pickGroup(kAutoGroupSize);
+    if (connect && group.empty()) group.push_back(server);
+
+    vpnWorker_ = std::thread([this, connect, group, routing = state.routing, settings = state.settings] {
         stats_.stop();
         core_.stop();
-        if (connect) core_.start(server, routing, settings);
+        if (connect) core_.start(group, routing, settings);
         PostMessageW(hwnd_, WM_VINYL_VPN_DONE, 0, 0);
     });
 }
@@ -894,17 +1008,85 @@ void MainWindow::applyVpnState() {
     VpnState before = vpn_;
     VpnState state = core_.state();
     if (vpnBusy_ && (state == VpnState::Stopped || state == VpnState::Stopping)) return;
+
+    if (blocking_) {
+        // Ядро работает, но это глухой туннель: наружу он никого не пускает.
+        // Для человека это по-прежнему переподключение, так и показываем.
+        vpn_ = state == VpnState::Error ? VpnState::Error : VpnState::Starting;
+        vpnError_ = text::wide(core_.message());
+        updateTrayTip();
+        updateTimer();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
     vpn_ = state;
     vpnError_ = text::wide(core_.message());
 
+    if (vpn_ != VpnState::Running) cachedActive_.clear();
     if (vpn_ == VpnState::Running && before != VpnState::Running) {
-        stats_.start();
+        stats_.start(core_.apiPort());
+        reconnectTry_ = 0;
+        wasRunning_ = true;
+        model_.rememberConnected(connectedServer_.id);
     }
     if (vpn_ != VpnState::Running && !vpnBusy_) stats_.stop();
+
+    // Ядро могло уйти само: моргнула сеть, отвалился сервер, кончился ключ. Оставлять
+    // человека без туннеля молча нельзя — пробуем поднять обратно, с паузой побольше
+    // на каждой следующей попытке. Если туннель еще ни разу не поднялся, дело не в
+    // обрыве, а в конфиге или правах: тут переподключение не поможет, показываем ошибку.
+    if (vpn_ == VpnState::Error && wantConnected_ && wasRunning_ && !vpnBusy_ && !destroying_) {
+        const unsigned delays[] = { 2000, 5000, 15000 };
+        const int attempts = (int)(sizeof(delays) / sizeof(delays[0]));
+        // С включенной защитой сдаваться некуда: трафик все равно заблокирован,
+        // так что пробуем дальше, пока человек сам не нажмет отключение.
+        const bool guard = cached_.settings.killSwitch;
+        if (reconnectTry_ < attempts || guard) {
+            const unsigned delay = delays[reconnectTry_ < attempts ? reconnectTry_ : attempts - 1];
+            reconnectTry_++;
+            applog::line("туннель оборвался, попытка " + std::to_string(reconnectTry_) +
+                         " через " + std::to_string(delay / 1000) + " с");
+            say(guard ? "Связь потеряна, трафик заблокирован" : "Соединение потеряно, переподключаемся");
+            scheduleReconnect(delay);
+            if (guard) blockTraffic();
+        } else {
+            applog::line("переподключиться не вышло, ждем человека");
+            wantConnected_ = false;
+            wasRunning_ = false;
+            reconnectTry_ = 0;
+        }
+    }
 
     updateTrayTip();
     updateTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::scheduleReconnect(unsigned delayMs) {
+    if (destroying_) return;
+    SetTimer(hwnd_, kReconnectTimer, delayMs, nullptr);
+}
+
+void MainWindow::cancelReconnect() {
+    KillTimer(hwnd_, kReconnectTimer);
+}
+
+void MainWindow::blockTraffic() {
+    if (vpnBusy_ || destroying_ || blocking_) return;
+    blocking_ = true;
+    vpnBusy_ = true;
+    vpn_ = VpnState::Starting;
+    vpnError_.clear();
+    updateTrayTip();
+    updateTimer();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    vpnWorker_ = std::thread([this, settings = cached_.settings] {
+        stats_.stop();
+        core_.stop();
+        core_.startBlocking(settings);
+        PostMessageW(hwnd_, WM_VINYL_VPN_DONE, 0, 0);
+    });
 }
 
 // --- действия ---
@@ -914,11 +1096,12 @@ void MainWindow::setTab(Tab tab) {
     closeEditor(false);
     tab_ = tab;
     // не с нуля: на первых кадрах содержимое было бы совсем прозрачным и мигало пустотой
-    tabFade_ = 0.45f;
+    tabFade_ = 0.12f;
     ui_.zones.clear();
     ui_.hot = ActNone;
     ui_.pressed = ActNone;
     if (tab == Tab::Routes) refreshApps();
+    if (tab == Tab::Connections) cachedConnections_ = stats_.connections();
     // журнал читаем с диска не сразу: пусть сначала уйдет первый кадр перехода
     if (tab == Tab::Settings) PostMessageW(hwnd_, WM_VINYL_LOG, 0, 0);
     updateTimer();
@@ -940,6 +1123,12 @@ void MainWindow::refreshApps() {
 }
 
 void MainWindow::onClick(int id) {
+    if (id >= ActServerFav) {
+        const AppState& state = cached_;
+        size_t index = (size_t)(id - ActServerFav);
+        if (index < state.servers.size()) model_.toggleFavorite(state.servers[index].id);
+        return;
+    }
     if (id >= ActDomainBase) {
         const AppState& state = cached_;
         size_t index = (size_t)(id - ActDomainBase);
@@ -979,8 +1168,12 @@ void MainWindow::onClick(int id) {
         return;
     }
 
-    if (id >= ActNavBase && id < ActNavBase + 4) {
+    if (id >= ActNavBase && id < ActNavBase + kTabCount) {
         setTab((Tab)(id - ActNavBase));
+        return;
+    }
+    if (id >= ActSortBase && id < ActSortBase + 4) {
+        model_.setSort((ServerSort)(id - ActSortBase));
         return;
     }
     if (id >= ActModeBase && id < ActModeBase + 3) {
@@ -1006,6 +1199,23 @@ void MainWindow::onClick(int id) {
     case ActBypassBanks: model_.setBypassBanks(!model_.state().routing.bypassBanks); break;
     case ActDirectRu: model_.setDirectRuSites(!model_.state().routing.directRuSites); break;
     case ActIpv6: model_.setIpv6(!model_.state().settings.ipv6); break;
+    case ActKillSwitch: model_.setKillSwitch(!model_.state().settings.killSwitch); break;
+    case ActTransportBase: model_.setTransport(Transport::Tunnel); break;
+    case ActTransportBase + 1: model_.setTransport(Transport::Proxy); break;
+    case ActCheckIp: model_.checkWhereAmI(); break;
+    case ActUseProxyMode:
+        // человек согласился на режим без прав прямо с карточки ошибки
+        model_.setTransport(Transport::Proxy);
+        model_.setNeedReconnect(false);
+        proxyHint_ = false;
+        refreshCache();
+        runVpn(true);
+        break;
+    case ActUpdate: {
+        const std::string url = model_.updateUrl();
+        if (!url.empty()) ShellExecuteW(hwnd_, L"open", text::wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    }
     case ActAutoConnect: model_.setAutoConnect(!model_.state().settings.autoConnect); break;
     case ActAutostart: {
         bool on = !autostart::enabled();
@@ -1380,9 +1590,40 @@ void MainWindow::trayMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | ((ready || on) && !vpnBusy_ ? 0 : MF_GRAYED), 101,
                 vpnBusy_ ? L"Подождите…" : on ? L"Отключить" : L"Подключить");
-    if (ready) {
-        std::wstring name = L"Сервер: " + text::wide(server.name);
-        AppendMenuW(menu, MF_STRING, 102, name.c_str());
+    // Сервер можно сменить не открывая окно: это самое частое действие после
+    // "подключить", а лезть за ним в список каждый раз утомительно.
+    trayServers_.clear();
+    HMENU servers = CreatePopupMenu();
+    AppendMenuW(servers, MF_STRING | (cached_.selectedId == kAutoServerId ? MF_CHECKED : 0),
+                200, L"Автовыбор");
+    trayServers_.push_back(kAutoServerId);
+
+    std::vector<size_t> indexes(cached_.servers.size());
+    for (size_t i = 0; i < indexes.size(); ++i) indexes[i] = i;
+    sortServers(cached_.servers, indexes, ServerSort::Ping, cachedPings_, cached_.favorites);
+    for (size_t i : indexes) {
+        if (trayServers_.size() > 8) break;
+        const Server& item = cached_.servers[i];
+        if (!item.unsupported.empty()) continue;
+        std::wstring label = text::wide(item.flag.empty() ? item.name : item.flag + " " + item.name);
+        auto ping = cachedPings_.find(item.id);
+        if (ping != cachedPings_.end() && ping->second > 0) {
+            label += L"   " + std::to_wstring(ping->second) + L" мс";
+        }
+        const UINT flags = MF_STRING | (cached_.selectedId == item.id ? MF_CHECKED : 0);
+        AppendMenuW(servers, flags, 200 + (UINT)trayServers_.size(), label.c_str());
+        trayServers_.push_back(item.id);
+    }
+    if (trayServers_.size() > 1) {
+        AppendMenuW(servers, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(servers, MF_STRING, 102, L"Весь список…");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(servers), L"Сервер");
+    } else {
+        DestroyMenu(servers);
+        if (ready) {
+            std::wstring name = L"Сервер: " + text::wide(server.name);
+            AppendMenuW(menu, MF_STRING, 102, name.c_str());
+        }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 103, L"Выход");

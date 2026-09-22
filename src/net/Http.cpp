@@ -62,6 +62,16 @@ void CALLBACK completed(HINTERNET, DWORD_PTR context, DWORD status, void* info, 
     pending->ready.notify_one();
 }
 
+// Одна сессия на весь процесс. Раньше мы открывали ее на каждый запрос, и winhttp
+// оставлял за собой хвост: статистика ходит к ядру раз в секунду, так что за час
+// набегали тысячи лишних хендлов. Закрывать сессию не надо, она живет до выхода.
+HINTERNET sharedSession() {
+    static HINTERNET session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                                           WINHTTP_FLAG_ASYNC);
+    return session;
+}
+
 std::string requestError(DWORD code) {
     if (code == ERROR_WINHTTP_TIMEOUT) return "Сервер не ответил вовремя";
     if (code == ERROR_WINHTTP_OPERATION_CANCELLED) return "Запрос отменён";
@@ -97,7 +107,7 @@ bool wait(Pending& pending, const std::atomic<bool>* cancel, Clock::time_point d
     return true;
 }
 
-// Прокси из настроек винды берем сами, один раз за запуск. Автопоиск (WPAD) в WinHTTP
+// Прокси из настроек винды берем сами. Автопоиск (WPAD) в WinHTTP
 // умеет висеть по 20 секунд, если в сети нет wpad-сервера, и подписка успевала отвалиться
 // по таймауту на ровном месте: с ним панель отвечала 4-18 секунд, без него 0.7.
 struct ProxyConfig {
@@ -106,23 +116,20 @@ struct ProxyConfig {
     std::wstring bypass;
 };
 
-const ProxyConfig& windowsProxy() {
-    static const ProxyConfig config = [] {
-        ProxyConfig out;
-        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie = {};
-        if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
-            if (ie.lpszProxy && *ie.lpszProxy) {
-                out.use = true;
-                out.server = ie.lpszProxy;
-                if (ie.lpszProxyBypass) out.bypass = ie.lpszProxyBypass;
-            }
-            if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
-            if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
-            if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+ProxyConfig windowsProxy() {
+    ProxyConfig out;
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie = {};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        if (ie.lpszProxy && *ie.lpszProxy) {
+            out.use = true;
+            out.server = ie.lpszProxy;
+            if (ie.lpszProxyBypass) out.bypass = ie.lpszProxyBypass;
         }
-        return out;
-    }();
-    return config;
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+    }
+    return out;
 }
 
 // Панели с привязкой к устройству (Remnawave и похожие) без этих заголовков отдают не
@@ -213,28 +220,13 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
 
     const bool local = _wcsicmp(host.c_str(), L"localhost") == 0 || host == L"127.0.0.1" ||
                        host == L"::1" || host == L"[::1]";
-    Handle session(WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY,
-                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
-    if (!session.value) {
+    HINTERNET session = sharedSession();
+    if (!session) {
         out.error = "Не поднялась сетевая сессия";
         return out;
     }
-    const ProxyConfig& proxy = windowsProxy();
-    if (proxy.use && !local) {
-        WINHTTP_PROXY_INFO info = {};
-        info.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-        info.lpszProxy = const_cast<wchar_t*>(proxy.server.c_str());
-        if (!proxy.bypass.empty()) info.lpszProxyBypass = const_cast<wchar_t*>(proxy.bypass.c_str());
-        WinHttpSetOption(session.value, WINHTTP_OPTION_PROXY, &info, sizeof(info));
-    }
-    const int timeout = std::max(timeoutMs, 1);
-    WinHttpSetTimeouts(session.value, timeout, timeout, timeout, timeout);
 
-    // сохраняем совместимость с панелями, которые перенаправляют подписку на http
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(session.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-
-    Handle connection(WinHttpConnect(session.value, host.c_str(), parts.nPort, 0));
+    Handle connection(WinHttpConnect(session, host.c_str(), parts.nPort, 0));
     if (!connection.value) {
         out.error = "Не получилось соединиться с сервером";
         return out;
@@ -246,6 +238,26 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
     if (!request.value) {
         out.error = "Не получилось отправить запрос";
         return out;
+    }
+
+    // Сессия общая, поэтому все, что зависит от конкретного запроса, ставим на сам запрос.
+    const int timeout = std::max(timeoutMs, 1);
+    WinHttpSetTimeouts(request.value, timeout, timeout, timeout, timeout);
+
+    // сохраняем совместимость с панелями, которые перенаправляют подписку на http
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+
+    if (!local) {
+        // Другой VPN может сменить системный прокси, пока Vinyl открыт.
+        const ProxyConfig proxy = windowsProxy();
+        if (proxy.use) {
+            WINHTTP_PROXY_INFO info = {};
+            info.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            info.lpszProxy = const_cast<wchar_t*>(proxy.server.c_str());
+            if (!proxy.bypass.empty()) info.lpszProxyBypass = const_cast<wchar_t*>(proxy.bypass.c_str());
+            WinHttpSetOption(request.value, WINHTTP_OPTION_PROXY, &info, sizeof(info));
+        }
     }
     if (!local) {
         const std::wstring& extra = extraHeaders();

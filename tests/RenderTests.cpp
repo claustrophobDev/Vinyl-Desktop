@@ -5,6 +5,10 @@
 #include "ui/Painter.h"
 #include "ui/Widgets.h"
 #include "ui/views/ServersView.h"
+#include "ui/views/ConnectionsView.h"
+#include "ui/views/HomeView.h"
+#include "ui/views/RoutesView.h"
+#include "ui/views/SettingsView.h"
 
 namespace {
 int failed = 0;
@@ -56,10 +60,11 @@ int main() {
         std::vector<std::wstring> logs;
         std::wstring empty, query;
         TrafficStats stats;
+        std::vector<LiveConnection> live;
         D2D1_RECT_F edit{};
         w::FieldEdit editState;
-        ViewContext context{p, ui, app, pings, refreshing, apps, logs, empty, empty, query, stats, nullptr, &edit,
-                            VpnState::Stopped, false, false, false, false, false,
+        ViewContext context{p, ui, app, pings, refreshing, apps, logs, empty, empty, query, empty, empty, empty, stats, live, nullptr, &edit,
+                            VpnState::Stopped, false, false, false, false, false, false, false,
                             ActNone, empty, editState,
                             0.f, 0.f, 0.f, 0.f, false};
         ServersView view;
@@ -81,6 +86,116 @@ int main() {
         query = L"not found";
         draw();
         for (const auto& zone : ui.zones) check(zone.id < ActServerBase, "empty search has no stale server zones");
+
+        // Сортировка и избранное: список большой, порядок считается в prepare,
+        // поэтому проверяем что перерисовка после смены режима не разъезжается.
+        query.clear();
+        app.favorites.insert(app.servers[900].id);
+        for (const auto mode : { ServerSort::Ping, ServerSort::Name, ServerSort::Country, ServerSort::Default }) {
+            app.settings.sort = mode;
+            view.invalidate();
+            draw();
+            bool favoriteOnTop = false;
+            for (const auto& zone : ui.zones) {
+                if (zone.id == ActServerBase + 900) favoriteOnTop = true;
+                check(zone.rect.left >= 20.f && zone.rect.right <= 880.f, "sorted rows stay inside the list");
+            }
+            check(favoriteOnTop, "favorite server is visible without scrolling in every sort mode");
+        }
+        app.favorites.clear();
+        app.settings.sort = ServerSort::Default;
+        view.invalidate();
+
+        // Ширина и высота содержимого в минимальном окне 1000x720.
+        // Проверяем реальные зоны действий во всех состояниях, без запуска VPN.
+        const auto compact = D2D1::RectF(20, 20, 740, 630);
+        HomeView home;
+        for (const auto state : {VpnState::Stopped, VpnState::Starting, VpnState::Running,
+                                 VpnState::Stopping, VpnState::Error}) {
+            context.vpn = state;
+            context.server = &app.servers.front();
+            context.pointerX = 1.f;
+            context.pointerY = -1.f;
+            context.angle = 127.f;
+            ui.reset();
+            p.begin(theme::background);
+            home.draw(context, compact);
+            check(p.end(), "compact home state renders with transformed disc");
+            bool connect = false;
+            for (const auto& zone : ui.zones) {
+                check(zone.rect.left >= compact.left && zone.rect.right <= compact.right &&
+                      zone.rect.top >= compact.top && zone.rect.bottom <= compact.bottom,
+                      "home controls stay within compact viewport");
+                if (zone.id == ActConnect) connect = true;
+            }
+            check(connect == (state != VpnState::Starting && state != VpnState::Stopping),
+                  "connection action disabled during both transitions");
+        }
+        context.vpn = VpnState::Stopped;
+        context.server = nullptr;
+        ui.reset();
+        p.begin(theme::background);
+        home.draw(context, compact);
+        check(p.end(), "empty home renders");
+        for (const auto& zone : ui.zones) check(zone.id != ActConnect, "empty home cannot attempt connection");
+
+        RoutesView routes;
+        SettingsView settings;
+        for (float scroll : {0.f, 300.f, 600.f}) {
+            context.scroll = scroll;
+            for (int page = 0; page < 2; ++page) {
+                ui.reset();
+                p.begin(theme::background);
+                if (page == 0) routes.draw(context, compact);
+                else settings.draw(context, compact);
+                check(p.end(), "compact settings and routes render at multiple scroll positions");
+                for (const auto& zone : ui.zones) {
+                    check(zone.rect.top >= compact.top + p.dp(62.f) && zone.rect.bottom <= compact.bottom,
+                          "scrolled controls do not cover fixed page header");
+                }
+            }
+        }
+        // Экран трафика: пустое состояние и длинный список живых соединений
+        ConnectionsView traffic;
+        context.scroll = 0.f;
+        context.vpn = VpnState::Stopped;
+        ui.reset();
+        p.begin(theme::background);
+        traffic.draw(context, compact);
+        check(p.end(), "traffic screen renders without connection");
+
+        for (int i = 0; i < 60; ++i) {
+            LiveConnection item;
+            item.host = "site" + std::to_string(i) + ".example";
+            item.process = "chrome.exe";
+            item.outbound = i % 2 ? "proxy" : "direct";
+            item.rule = i % 2 ? "final" : "rule_set";
+            item.download = (long long)i * 4096;
+            item.upload = (long long)i * 512;
+            live.push_back(item);
+        }
+        context.vpn = VpnState::Running;
+        for (float scroll : {0.f, 400.f, 1200.f}) {
+            context.scroll = scroll;
+            ui.reset();
+            p.begin(theme::background);
+            const float height = traffic.draw(context, compact);
+            check(p.end(), "traffic list renders at multiple scroll positions");
+            check(height > compact.bottom - compact.top, "long connection list scrolls");
+        }
+        context.vpn = VpnState::Stopped;
+        context.scroll = 0.f;
+        live.clear();
+
+        ui.hot = ActAutoConnect;
+        check(ui.animate(1.f / 60.f, true), "hover requests animation frames");
+        check(ui.hoverAmount(ActAutoConnect) > 0.f && ui.hoverAmount(ActAutoConnect) < 1.f,
+              "hover interpolates instead of jumping");
+        for (int i = 0; i < 100; ++i) ui.animate(1.f / 60.f, true);
+        check(!ui.needsFrame, "settled UI stops requesting animation frames");
+        ui.hot = ActNone;
+        ui.animate(1.f / 60.f, false);
+        check(ui.hoverAmount(ActAutoConnect) == 0.f && !ui.needsFrame, "reduced motion settles immediately");
         p.discard();
         check(p.create(window, 96), "render target can recover after discard");
     }

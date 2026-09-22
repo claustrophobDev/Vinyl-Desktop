@@ -26,6 +26,7 @@ enum class Font {
     Icon,         // Segoe MDL2 Assets
     Emoji,        // флаги
     Mono,         // журнал
+    Hero,         // главный экран
     Count
 };
 
@@ -69,6 +70,9 @@ public:
              const D2D1_COLOR_F& color, float width);
     void line(D2D1_POINT_2F a, D2D1_POINT_2F b, const D2D1_COLOR_F& color, float width = 1.0f);
     void glow(D2D1_POINT_2F center, float radius, const D2D1_COLOR_F& color, float strength);
+    // Локальная плоскость объёмного объекта. Дуги и дорожки остаются кешируемыми.
+    void pushTransform(const D2D1_MATRIX_3X2_F& transform);
+    void popTransform();
 
     // текст
     void text(const std::wstring& s, Font font, D2D1_RECT_F r, const D2D1_COLOR_F& color,
@@ -148,6 +152,7 @@ private:
     std::vector<Glow> glows_;
     std::vector<Arc> arcs_;
     std::vector<D2D1_RECT_F> clips_;
+    std::vector<D2D1_MATRIX_3X2_F> transforms_;
 
     HWND hwnd_ = nullptr;
     bool fontsReady_ = false;

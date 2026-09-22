@@ -8,6 +8,10 @@ namespace text {
 
 std::wstring wide(const std::string& utf8);
 std::string narrow(const std::wstring& s);
+bool isValidUtf8(const std::string& s);
+// Только для отображаемого текста: заменяет поврежденные байты символом U+FFFD.
+// Адреса, ключи и пароли так исправлять нельзя.
+std::string sanitizeUtf8(const std::string& s);
 
 std::string trim(const std::string& s);
 std::string lower(const std::string& s);

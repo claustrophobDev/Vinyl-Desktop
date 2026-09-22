@@ -4,6 +4,8 @@
 #include <bcrypt.h>
 
 #include <cstdio>
+#include <charconv>
+#include <climits>
 
 namespace text {
 
@@ -23,6 +25,15 @@ std::string narrow(const std::wstring& s) {
     std::string out((size_t)need, '\0');
     WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), need, nullptr, nullptr);
     return out;
+}
+
+bool isValidUtf8(const std::string& s) {
+    return s.empty() || (s.size() <= INT_MAX &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0) > 0);
+}
+
+std::string sanitizeUtf8(const std::string& s) {
+    return isValidUtf8(s) ? s : narrow(wide(s));
 }
 
 static bool isSpace(char c) {
@@ -243,20 +254,16 @@ int toInt(const std::string& s, int fallback) {
 long long toLong(const std::string& s, long long fallback) {
     std::string v = trim(s);
     if (v.empty()) return fallback;
-    size_t i = 0;
-    bool negative = false;
-    if (v[0] == '-' || v[0] == '+') {
-        negative = v[0] == '-';
-        i = 1;
+    const char* first = v.data();
+    const char* last = first + v.size();
+    // from_chars понимает минус, но плюс нужно пропустить самим.
+    if (*first == '+') {
+        ++first;
+        if (first == last || *first < '0' || *first > '9') return fallback;
     }
-    if (i >= v.size()) return fallback;
     long long result = 0;
-    for (; i < v.size(); i++) {
-        if (v[i] < '0' || v[i] > '9') return fallback;
-        result = result * 10 + (v[i] - '0');
-        if (result < 0) return fallback;   // переполнение
-    }
-    return negative ? -result : result;
+    const auto parsed = std::from_chars(first, last, result);
+    return parsed.ec == std::errc{} && parsed.ptr == last ? result : fallback;
 }
 
 } // namespace text

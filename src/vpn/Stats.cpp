@@ -5,6 +5,8 @@
 #include <string>
 
 #include "core/Json.h"
+#include "core/Text.h"
+#include "core/LinkParser.h"
 #include "core/SingBoxConfig.h"
 #include "net/Http.h"
 
@@ -28,9 +30,10 @@ void TrafficStats::reset() {
     upTotal_.store(0);
 }
 
-void TrafficStats::start() {
+void TrafficStats::start(int apiPort) {
     stop();
     reset();
+    apiPort_.store(apiPort > 0 ? apiPort : SingBoxConfig::kClashApiPort);
     startedAt_.store(nowSeconds());
     stopping_.store(false);
     try {
@@ -49,6 +52,16 @@ void TrafficStats::stop() {
     startedAt_.store(0);
 }
 
+std::vector<LiveConnection> TrafficStats::connections() const {
+    std::lock_guard<std::mutex> lock(connectionsMutex_);
+    return connections_;
+}
+
+std::string TrafficStats::activeMember() const {
+    std::lock_guard<std::mutex> lock(connectionsMutex_);
+    return activeMember_;
+}
+
 long long TrafficStats::uptime() const {
     long long started = startedAt_.load();
     if (started == 0) return 0;
@@ -56,7 +69,11 @@ long long TrafficStats::uptime() const {
 }
 
 void TrafficStats::loop() {
-    std::string url = "http://127.0.0.1:" + std::to_string(SingBoxConfig::kClashApiPort) + "/connections";
+    const std::string base = "http://127.0.0.1:" + std::to_string(apiPort_.load());
+    const std::string url = base + "/connections";
+    // Кого держит группа автовыбора, меняется редко, поэтому спрашиваем раз в пять кругов.
+    const std::string groupUrl = base + "/proxies/" + LinkParser::kProxyTag;
+    int groupTick = 0;
     long long lastDown = -1;
     long long lastUp = -1;
     auto lastSample = std::chrono::steady_clock::now();
@@ -87,6 +104,44 @@ void TrafficStats::loop() {
                 downTotal_.store(down);
                 upTotal_.store(up);
                 received = true;
+
+                // тот же ответ содержит и список живых соединений, второй раз ходить незачем
+                std::vector<LiveConnection> live;
+                auto list = json.find("connections");
+                if (list != json.end() && list->is_array()) {
+                    live.reserve(list->size());
+                    for (const Json& item : *list) {
+                        if (!item.is_object()) continue;
+                        LiveConnection entry;
+                        auto meta = item.find("metadata");
+                        if (meta != item.end() && meta->is_object()) {
+                            entry.host = meta->value("host", std::string());
+                            if (entry.host.empty()) entry.host = meta->value("destinationIP", std::string());
+                            const std::string path = meta->value("processPath", std::string());
+                            entry.process = text::afterLast(path, '\\');
+                        }
+                        auto chains = item.find("chains");
+                        if (chains != item.end() && chains->is_array() && !chains->empty()) {
+                            // цепочка идет от последнего звена к первому, наружу смотрит нулевое
+                            const Json& first = (*chains)[0];
+                            if (first.is_string()) entry.outbound = first.get<std::string>();
+                        }
+                        entry.rule = item.value("rule", std::string());
+                        entry.download = std::max(0ll, item.value("download", 0ll));
+                        entry.upload = std::max(0ll, item.value("upload", 0ll));
+                        if (entry.host.empty()) continue;
+                        live.push_back(std::move(entry));
+                    }
+                    // самые тяжелые наверх, хвост не показываем: список и так живой
+                    std::sort(live.begin(), live.end(), [](const LiveConnection& a, const LiveConnection& b) {
+                        return a.download + a.upload > b.download + b.upload;
+                    });
+                    if (live.size() > 60) live.resize(60);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(connectionsMutex_);
+                    connections_ = std::move(live);
+                }
             }
         } catch (const std::exception&) {
             // ядро могло еще не поднять свой api, просто ждем следующий круг
@@ -96,9 +151,28 @@ void TrafficStats::loop() {
             upSpeed_.store(0);
         }
 
+        if (received && --groupTick <= 0) {
+            groupTick = 5;
+            try {
+                http::Response group = http::get(groupUrl, &stopping_, 1000);
+                if (group.ok) {
+                    Json json = Json::parse(group.body);
+                    // у одиночного сервера тип не URLTest и поля now нет — это нормально
+                    const std::string now = json.value("now", std::string());
+                    std::lock_guard<std::mutex> lock(connectionsMutex_);
+                    activeMember_ = now;
+                }
+            } catch (const std::exception&) {
+                // не ответило — покажем прошлое значение, беды нет
+            }
+        }
+
         std::unique_lock<std::mutex> lock(waitMutex_);
         wake_.wait_until(lock, nextPoll, [this] { return stopping_.load(); });
     }
     downSpeed_.store(0);
     upSpeed_.store(0);
+    std::lock_guard<std::mutex> lock(connectionsMutex_);
+    connections_.clear();
+    activeMember_.clear();
 }

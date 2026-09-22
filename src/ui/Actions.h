@@ -7,7 +7,7 @@ enum Action {
     ActMaximize,
     ActCloseWindow,
     ActConnect,
-    ActNavBase,          // +0..3 вкладки
+    ActNavBase,          // +0..4 вкладки
     ActPaste = 20,
     ActPingAll,
     ActRefreshAll,
@@ -34,6 +34,12 @@ enum Action {
     ActLogCopy,
     ActLogFolder,
     ActGithub,
+    ActKillSwitch,
+    ActUpdate,
+    ActTransportBase = 80,   // +0..1 туннель или системный прокси
+    ActSortBase = 84,        // +0..3 как сортировать список серверов
+    ActUseProxyMode = 88,    // с карточки ошибки: включить режим без прав и подключиться
+    ActCheckIp,              // спросить у сети, с какого адреса нас видно
 
     ActServerBase = 0x1000000,
     ActServerDelete = 0x2000000,
@@ -41,8 +47,12 @@ enum Action {
     ActSubDelete = 0x4000000,
     ActAppBase = 0x5000000,
     ActDomainBase = 0x6000000,
+    // проверяется первым в обработчике, поэтому и номер самый большой
+    ActServerFav = 0x7000000,
 };
 
 static_assert(ActBypassBanks > ActModeBase + 2);
 static_assert(ActIpv6 > ActDnsBase + 2);
-static_assert(ActPaste > ActNavBase + 3);
+static_assert(ActPaste > ActNavBase + 4);
+static_assert(ActServerBase > ActTransportBase + 1);
+static_assert(ActUseProxyMode > ActSortBase + 3);

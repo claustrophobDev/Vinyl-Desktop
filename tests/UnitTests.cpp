@@ -1,6 +1,7 @@
 // тесты на логику: строки, ссылки, конфиг, флаги, состояние
 
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,8 @@
 #include "core/SingBoxConfig.h"
 #include "core/Text.h"
 #include "data/Storage.h"
+#include "net/Update.h"
+#include "net/Whoami.h"
 #include "ui/Format.h"
 
 namespace {
@@ -66,6 +69,12 @@ void testText() {
     EQ(text::urlDecode("%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82"), "Привет");
     EQ(text::urlDecode("100%"), "100%");
     EQ(text::urlDecode("%zz"), "%zz");
+    CHECK(text::isValidUtf8(""));
+    CHECK(text::isValidUtf8("Привет 🌍"));
+    CHECK(!text::isValidUtf8("bad\xFF"));
+    CHECK(!text::isValidUtf8("\xED\xA0\x80"));
+    EQ(text::sanitizeUtf8("Привет 🌍"), "Привет 🌍");
+    EQ(text::sanitizeUtf8("bad\xFF"), "bad\xEF\xBF\xBD");
 
     std::string decoded;
     CHECK(text::fromBase64("aGVsbG8=", decoded));
@@ -110,6 +119,16 @@ void testText() {
     EQ(text::toInt("", 5), 5);
     EQ(text::toInt("12abc", 5), 5);
     EQ(text::toLong("999999999999999999999", 5), 5);
+    EQ(text::toLong("9223372036854775807", 5), (std::numeric_limits<long long>::max)());
+    EQ(text::toLong("-9223372036854775808", 5), (std::numeric_limits<long long>::min)());
+    EQ(text::toLong("9223372036854775808", 5), 5);
+    EQ(text::toLong("-9223372036854775809", 5), 5);
+    EQ(text::toLong("18446744073709551616", 5), 5);
+    EQ(text::toLong("18446744073709551617", 5), 5);
+    EQ(text::toInt("18446744073709552059", -1), -1);
+    EQ(text::toLong(" +42 ", 5), 42);
+    EQ(text::toLong("+-42", 5), 5);
+    EQ(text::toLong("+", 5), 5);
 }
 
 // --- разбор ссылки ---
@@ -336,6 +355,13 @@ void testSubscription() {
 
     Server broken;
     CHECK(!LinkParser::toServer("вообще не ссылка", "", broken));
+    CHECK(!LinkParser::toServer("vless://id@a.tld:18446744073709552059", "", broken));
+    CHECK(!LinkParser::toServer("ss://" + text::toBase64("aes-128-gcm:pass@bad\xFF:443"), "", broken));
+    Server unsupported;
+    CHECK(LinkParser::toServer("vless://id@a.tld:443?type=%FF", "", unsupported));
+    AppState unsupportedState;
+    unsupportedState.servers.push_back(unsupported);
+    CHECK(Json::accept(Storage::toJson(unsupportedState)));
 
     // панель может завернуть ссылки в json, столбиком их там нет
     std::string wrapped = R"({"subscription":{"links":["vless://id@a.tld:443?security=tls#A",)"
@@ -473,6 +499,114 @@ void testConfig() {
     }
     CHECK(hasDomain);
     CHECK(domainsConfig["dns"].find("rules") != domainsConfig["dns"].end());
+
+    // прямым доменам AAAA не отдаем: наружу они идут мимо туннеля, а ipv6 там обычно нет
+    bool dropsAaaa = false;
+    bool asksLocal = false;
+    for (const Json& rule : domainsConfig["dns"]["rules"]) {
+        if (rule.value("action", "") == "predefined" &&
+            rule.find("query_type") != rule.end() &&
+            rule["query_type"][0].get<std::string>() == "AAAA" &&
+            rule.value("rcode", "") == "NOERROR") {
+            dropsAaaa = true;
+        }
+        if (rule.value("server", "") == "dns-local") asksLocal = true;
+    }
+    CHECK(dropsAaaa);
+    CHECK(asksLocal);
+
+    // готовые списки от sing-box качаются через туннель и ложатся в кеш
+    Json geoConfig = Json::parse(SingBoxConfig::build(proxy, withDomains, settings,
+                                                      SingBoxConfig::Ports(), "C:\\vinyl\\geo"));
+    CHECK(geoConfig["route"].find("rule_set") != geoConfig["route"].end());
+    bool geoThroughProxy = false;
+    for (const Json& source : geoConfig["route"]["rule_set"]) {
+        if (source.value("tag", "") != "geosite-ru") continue;
+        geoThroughProxy = source.value("type", "") == "remote" &&
+                          source["http_client"].value("detour", "") == "proxy" &&
+                          source.value("update_interval", "") == "7d";
+    }
+    CHECK(geoThroughProxy);
+    CHECK(geoConfig["experimental"]["cache_file"]["enabled"].get<bool>());
+
+    bool geoGoesDirect = false;
+    for (const Json& rule : geoConfig["route"]["rules"]) {
+        if (rule.find("rule_set") == rule.end()) continue;
+        if (rule.value("outbound", "") == "direct") geoGoesDirect = true;
+    }
+    CHECK(geoGoesDirect);
+
+    // без галок наборы не качаем вовсе, незачем ходить в сеть
+    Routing bare;
+    bare.bypassBanks = false;
+    Json bareConfig = Json::parse(SingBoxConfig::build(proxy, bare, settings,
+                                                       SingBoxConfig::Ports(), "C:\\vinyl\\geo"));
+    CHECK(bareConfig["route"].find("rule_set") == bareConfig["route"].end());
+    CHECK(bareConfig["experimental"].find("cache_file") == bareConfig["experimental"].end());
+
+    // режим без прав администратора: вместо адаптера обычный локальный прокси,
+    // адрес которого ядро само прописывает в настройки винды
+    Settings proxyMode;
+    proxyMode.transport = Transport::Proxy;
+    Json proxyConfig = Json::parse(SingBoxConfig::build(proxy, all, proxyMode));
+    EQ(proxyConfig["inbounds"][0]["type"].get<std::string>(), "mixed");
+    CHECK(proxyConfig["inbounds"][0]["set_system_proxy"].get<bool>());
+    EQ(proxyConfig["inbounds"][0]["listen"].get<std::string>(), "127.0.0.1");
+    EQ((long long)proxyConfig["inbounds"][0]["listen_port"].get<int>(), SingBoxConfig::kProxyPort);
+    // маршруты от режима не зависят, иначе в прокси пропал бы обход рф-сайтов
+    EQ(proxyConfig["route"]["final"].get<std::string>(), "proxy");
+
+    // защита при обрыве в этом режиме тоже держит прокси, иначе браузер уйдет мимо
+    Json proxyBlocking = Json::parse(SingBoxConfig::buildBlocking(proxyMode));
+    EQ(proxyBlocking["inbounds"][0]["type"].get<std::string>(), "mixed");
+    EQ(proxyBlocking["route"]["rules"][0]["action"].get<std::string>(), "reject");
+
+    // режим переживает перезапуск вместе с остальными настройками
+    AppState withProxy;
+    withProxy.settings.transport = Transport::Proxy;
+    AppState reloaded = Storage::fromJson(Storage::toJson(withProxy));
+    CHECK(reloaded.settings.transport == Transport::Proxy);
+
+    // Группа автовыбора: ядро само меряет задержку и держит лучший сервер.
+    SingBoxConfig::Target target;
+    target.group.push_back({ "srv-a", LinkParser::toProxy("trojan://p@a.tld:443", "srv-a") });
+    target.group.push_back({ "srv-b", LinkParser::toProxy("trojan://p@b.tld:443", "srv-b") });
+    Json groupConfig = Json::parse(SingBoxConfig::build(target, all, settings));
+    const Json& urltest = groupConfig["outbounds"][0];
+    EQ(urltest["type"].get<std::string>(), "urltest");
+    // группа должна называться так же, как одиночный прокси, иначе маршруты не найдут ее
+    EQ(urltest["tag"].get<std::string>(), "proxy");
+    EQ((long long)urltest["outbounds"].size(), 2);
+    EQ(urltest["outbounds"][0].get<std::string>(), "srv-a");
+    CHECK(!urltest["interrupt_exist_connections"].get<bool>());
+    // участники лежат рядом со своими тегами, плюс direct
+    EQ((long long)groupConfig["outbounds"].size(), 4);
+    EQ(groupConfig["outbounds"][1]["tag"].get<std::string>(), "srv-a");
+    EQ(groupConfig["route"]["final"].get<std::string>(), "proxy");
+
+    // Без локальных файлов наборы не подключаем вовсе: ядро отказывается стартовать,
+    // если не смогло их скачать, и человек остается вообще без связи.
+    CHECK(domainsConfig["route"].find("rule_set") == domainsConfig["route"].end());
+    const std::string geoDir = "C:\\vinyl\\geo";
+    Json withGeo = Json::parse(SingBoxConfig::build(proxy, withDomains, settings,
+                                                    SingBoxConfig::Ports(), geoDir));
+    CHECK(withGeo["route"].find("rule_set") != withGeo["route"].end());
+    bool hasInitial = false;
+    for (const Json& source : withGeo["route"]["rule_set"]) {
+        if (source.value("tag", "") != "geosite-ru") continue;
+        hasInitial = source.value("initial_path", "") == geoDir + "\\geosite-category-ru.srs";
+    }
+    CHECK(hasInitial);
+    CHECK((long long)SingBoxConfig::geoFileNames().size() == 4);
+
+    // глухой туннель: адаптер поднят, наружу не уходит ничего
+    Json blocking = Json::parse(SingBoxConfig::buildBlocking(settings));
+    EQ(blocking["inbounds"][0]["type"].get<std::string>(), "tun");
+    CHECK(blocking["inbounds"][0]["strict_route"].get<bool>());
+    EQ((long long)blocking["route"]["rules"].size(), 1);
+    EQ(blocking["route"]["rules"][0]["action"].get<std::string>(), "reject");
+    // условий у правила быть не должно: иначе часть трафика пройдет мимо защиты
+    EQ((long long)blocking["route"]["rules"][0].size(), 1);
 }
 
 // --- файл состояния ---
@@ -570,6 +704,106 @@ void testFormat() {
     EQ(fmt::serversWord(122), L"сервера");
 }
 
+// --- порядок серверов в списке ---
+
+void testServerSort() {
+    group("сортировка серверов");
+
+    std::vector<Server> servers(4);
+    servers[0].id = "a"; servers[0].name = "Berlin";    servers[0].flag = Flags::flagOf("DE");
+    servers[1].id = "b"; servers[1].name = "Amsterdam"; servers[1].flag = Flags::flagOf("NL");
+    servers[2].id = "c"; servers[2].name = "Tokyo";     servers[2].flag = Flags::flagOf("JP");
+    servers[3].id = "d"; servers[3].name = "Paris";     servers[3].flag = "";
+
+    // c не ответил, d вообще не пинговали — оба должны оказаться в конце
+    const std::map<std::string, int> pings = { { "a", 120 }, { "b", 40 }, { "c", -1 } };
+
+    auto order = [&](ServerSort mode, const std::set<std::string>& favorites) {
+        std::vector<size_t> indexes = { 0, 1, 2, 3 };
+        sortServers(servers, indexes, mode, pings, favorites);
+        std::string out;
+        for (size_t i : indexes) out += servers[i].id;
+        return out;
+    };
+
+    // порядок панели не трогаем
+    EQ(order(ServerSort::Default, {}), "abcd");
+    EQ(order(ServerSort::Ping, {}), "bacd");
+    EQ(order(ServerSort::Name, {}), "badc");
+    // без флага страна неизвестна, такие уходят вниз
+    EQ(order(ServerSort::Country, {}), "acbd");
+
+    // избранное всегда сверху, внутри избранных работает тот же признак
+    EQ(order(ServerSort::Default, { "c" }), "cabd");
+    EQ(order(ServerSort::Ping, { "c" }), "cbad");
+    EQ(order(ServerSort::Ping, { "c", "d" }), "cdba");
+
+    // пустой список не должен падать
+    std::vector<size_t> empty;
+    sortServers(servers, empty, ServerSort::Ping, pings, {});
+    CHECK(empty.empty());
+
+    EQ(serverSortKey(ServerSort::Country), "COUNTRY");
+    ServerSort back = ServerSort::Default;
+    CHECK(serverSortFromKey("PING", back));
+    CHECK(back == ServerSort::Ping);
+    CHECK(!serverSortFromKey("ЧУШЬ", back));
+    CHECK(back == ServerSort::Ping);
+}
+
+// --- проверка соединения ---
+
+void testWhoami() {
+    group("проверка соединения");
+
+    whoami::Where where;
+    CHECK(whoami::parse(R"({"ip":"1.2.3.4","success":true,"country":"Japan"})", where));
+    EQ(where.ip, "1.2.3.4");
+    EQ(where.country, "Japan");
+    CHECK(where.ok);
+
+    // второй сервис называет страну иначе
+    whoami::Where other;
+    CHECK(whoami::parse(R"({"ip":"5.6.7.8","country_iso":"NL"})", other));
+    EQ(other.country, "NL");
+
+    // ipwho.is на ошибке отвечает двухсотым, но с success: false
+    whoami::Where failed;
+    CHECK(!whoami::parse(R"({"success":false,"message":"Invalid IP"})", failed));
+    CHECK(!failed.ok);
+
+    // мусор и обрезанный ответ не должны ронять программу
+    whoami::Where broken;
+    CHECK(!whoami::parse("не json вовсе", broken));
+    CHECK(!whoami::parse("{\"ip\":", broken));
+    CHECK(!whoami::parse("[]", broken));
+    CHECK(!whoami::parse(R"({"country":"Japan"})", broken));
+
+    // битую кодировку от сервиса чиним, а не тащим в интерфейс
+    whoami::Where dirty;
+    CHECK(whoami::parse("{\"ip\":\"9.9.9.9\",\"country\":\"badÿ\"}", dirty));
+    CHECK(text::isValidUtf8(dirty.country));
+}
+
+// --- сравнение версий ---
+
+void testUpdate() {
+    group("версии");
+    CHECK(update::isNewer("2.3.0", "2.2.0"));
+    CHECK(update::isNewer("v2.3.0", "2.2.9"));
+    // по строкам 2.10 меньше 2.9, поэтому сравниваем числами
+    CHECK(update::isNewer("2.10.0", "2.9.3"));
+    CHECK(update::isNewer("3.0.0", "2.99.99"));
+    CHECK(update::isNewer("2.2.1", "2.2"));
+    CHECK(!update::isNewer("2.2.0", "2.2.0"));
+    CHECK(!update::isNewer("2.1.9", "2.2.0"));
+    CHECK(!update::isNewer("2.2", "2.2.0"));
+    // предрелизы и мусор за номером не считаем поводом обновляться
+    CHECK(!update::isNewer("2.2.0-beta", "2.2.0"));
+    CHECK(!update::isNewer("", "2.2.0"));
+    CHECK(!update::isNewer("никакая", "2.2.0"));
+}
+
 } // namespace
 
 int main() {
@@ -581,6 +815,9 @@ int main() {
     testConfig();
     testStorage();
     testFormat();
+    testServerSort();
+    testWhoami();
+    testUpdate();
 
     printf("\n----------------------------------------\n");
     if (gFailed == 0) {

@@ -28,6 +28,7 @@ std::wstring logFile()     { return join(dataDir(), L"vinyl.log"); }
 std::wstring coreLogFile() { return join(dataDir(), L"core.log"); }
 std::wstring configFile()  { return join(dataDir(), L"config.json"); }
 std::wstring coreDir()     { return join(exeDir(), L"core"); }
+std::wstring geoDir()      { return join(exeDir(), L"geo"); }
 // ядро запускаем из его же папки, иначе оно не найдет рядом wintun.dll
 std::wstring coreExe()     { return join(coreDir(), L"sing-box.exe"); }
 

@@ -31,8 +31,10 @@ inline const char* kProxyTag = "proxy";
 bool isProxyLink(const std::string& s);
 ParsedLink parse(const std::string& link);
 
-// бросает NotSupportedError если сервер ядру не по зубам
-Proxy toProxy(const std::string& link);
+// бросает NotSupportedError если сервер ядру не по зубам.
+// tag пустой — обычный одиночный прокси; для участников группы автовыбора
+// передаем свой тег, чтобы ядро могло их различать
+Proxy toProxy(const std::string& link, const std::string& tag = std::string());
 
 // false если ссылку вообще не разобрать
 bool toServer(const std::string& link, const std::string& subId, Server& out);

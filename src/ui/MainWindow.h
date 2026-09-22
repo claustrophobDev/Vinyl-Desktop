@@ -14,6 +14,7 @@
 #include "ui/Actions.h"
 #include "ui/Painter.h"
 #include "ui/Widgets.h"
+#include "ui/views/ConnectionsView.h"
 #include "ui/views/HomeView.h"
 #include "ui/views/RoutesView.h"
 #include "ui/views/ServersView.h"
@@ -21,7 +22,8 @@
 #include "vpn/Core.h"
 #include "vpn/Stats.h"
 
-enum class Tab { Home = 0, Servers = 1, Routes = 2, Settings = 3 };
+enum class Tab { Home = 0, Servers = 1, Routes = 2, Connections = 3, Settings = 4 };
+inline const int kTabCount = 5;
 
 // куда сейчас печатает пользователь
 enum class EditTarget { None, Add, Domain, AppSearch, ServerSearch };
@@ -32,6 +34,8 @@ class MainWindow {
 public:
     bool create(HINSTANCE inst, bool autoConnect = true);
     void show(int cmdShow);
+    // нас перезапустили с правами специально ради подключения
+    void startConnect();
     HWND hwnd() const { return hwnd_; }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM w, LPARAM l);
@@ -49,7 +53,14 @@ private:
     void toggleVpn();
     void runVpn(bool connect);
     void applyVpnState();
+    // ядро упало само или машина вернулась из сна: поднимаем туннель обратно
+    void scheduleReconnect(unsigned delayMs);
+    void cancelReconnect();
+    // поднимает глухой туннель, чтобы на время переподключения ничего не утекло
+    void blockTraffic();
     void refreshApps();
+    // кого держит группа автовыбора: спрашиваем у ядра и переводим id в имя
+    void refreshActiveServer();
     void pickApp();
     // продвигает анимации на прошедшее время, true если нужен следующий кадр
     bool animate();
@@ -82,7 +93,7 @@ private:
     void updateDpi();
     D2D1_RECT_F contentArea(D2D1_SIZE_F size) const;
     float titleBarH() const { return painter_.dp(48.f); }
-    float sidebarW() const { return painter_.dp(226.f); }
+    float sidebarW() const { return painter_.dp(216.f); }
     float scroll() const { return scroll_[(int)tab_]; }
     void setScroll(float value);
 
@@ -97,6 +108,7 @@ private:
     TrafficStats stats_;
 
     HomeView homeView_;
+    ConnectionsView connectionsView_;
     ServersView serversView_;
     RoutesView routesView_;
     SettingsView settingsView_;
@@ -108,15 +120,23 @@ private:
     bool hasCachedServer_ = false;
     bool cachedPinging_ = false;
     bool cachedAutostart_ = false;
+    std::wstring cachedUpdate_;
+    std::wstring cachedWhere_;
+    // имя сервера, который группа автовыбора держит прямо сейчас
+    std::wstring cachedActive_;
+    bool cachedCheckingWhere_ = false;
+    std::vector<LiveConnection> cachedConnections_;
 
     Tab tab_ = Tab::Home;
-    float scroll_[4] = { 0, 0, 0, 0 };
-    float scrollTarget_[4] = { 0, 0, 0, 0 };
+    float scroll_[kTabCount] = {};
+    float scrollTarget_[kTabCount] = {};
     float contentHeight_ = 0.f;
     float angle_ = 0.f;
     float glow_ = 0.f;
     float navPosition_ = 0.f;
     float discHover_ = 0.f;
+    float pointerX_ = 0.f, pointerY_ = 0.f;
+    float targetPointerX_ = 0.f, targetPointerY_ = 0.f;
     float tabFade_ = 1.f;     // 0 сразу после смены вкладки, разгорается до 1
     float toastFade_ = 0.f;
     std::wstring toastShown_; // держим текст пока сообщение уезжает
@@ -132,6 +152,15 @@ private:
     std::thread vpnWorker_;
     bool vpnBusy_ = false;
     Server connectedServer_;
+    // человек хочет быть подключенным: пока это так, обрыв — повод переподключиться
+    bool wantConnected_ = false;
+    // туннель уже работал в этом подключении: значит ошибка — это обрыв, а не кривой конфиг
+    bool wasRunning_ = false;
+    // в правах отказали: на карточке ошибки показываем выход через системный прокси
+    bool proxyHint_ = false;
+    // сейчас поднят глухой туннель: ядро работает, но наружу не выпускает
+    bool blocking_ = false;
+    int reconnectTry_ = 0;
 
     VpnState vpn_ = VpnState::Stopped;
     std::wstring vpnError_;
@@ -159,6 +188,8 @@ private:
     ULONGLONG toastUntil_ = 0;
 
     bool trayAdded_ = false;
+    // что лежит в подменю трея: 0 — автовыбор, дальше лучшие серверы по пингу
+    std::vector<std::string> trayServers_;
     bool tracking_ = false;
     // где стоял курсор на последней прокрутке: после нее под ним уже другая строка
     POINT wheelCursor_ = { -1, -1 };

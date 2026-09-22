@@ -1,5 +1,74 @@
 #include "data/Models.h"
 
+#include <algorithm>
+#include <climits>
+
+#include "core/Flags.h"
+#include "core/Text.h"
+
+const char* serverSortKey(ServerSort s) {
+    switch (s) {
+    case ServerSort::Default: return "DEFAULT";
+    case ServerSort::Ping:    return "PING";
+    case ServerSort::Name:    return "NAME";
+    case ServerSort::Country: return "COUNTRY";
+    }
+    return "DEFAULT";
+}
+
+bool serverSortFromKey(const std::string& key, ServerSort& out) {
+    if (key == "DEFAULT") { out = ServerSort::Default; return true; }
+    if (key == "PING")    { out = ServerSort::Ping;    return true; }
+    if (key == "NAME")    { out = ServerSort::Name;    return true; }
+    if (key == "COUNTRY") { out = ServerSort::Country; return true; }
+    return false;
+}
+
+void sortServers(const std::vector<Server>& servers, std::vector<size_t>& indexes, ServerSort mode,
+                 const std::map<std::string, int>& pings, const std::set<std::string>& favorites) {
+    auto starred = [&](size_t i) {
+        return i < servers.size() && favorites.count(servers[i].id) > 0;
+    };
+    // не пинговали или сервер не ответил — такие всегда в конец, а не в начало
+    auto pingOf = [&](size_t i) {
+        if (i >= servers.size()) return INT_MAX;
+        auto it = pings.find(servers[i].id);
+        return (it == pings.end() || it->second <= 0) ? INT_MAX : it->second;
+    };
+    auto nameOf = [&](size_t i) {
+        return i < servers.size() ? text::lower(servers[i].name) : std::string();
+    };
+    // без флага страна неизвестна, такие уходят вниз списка
+    auto countryOf = [&](size_t i) {
+        std::string code = i < servers.size() ? Flags::codeOf(servers[i].flag) : std::string();
+        return code.empty() ? std::string("ÿ") : code;
+    };
+
+    // stable_sort: при равных ключах порядок остается тем, что прислала панель
+    std::stable_sort(indexes.begin(), indexes.end(), [&](size_t a, size_t b) {
+        if (starred(a) != starred(b)) return starred(a);
+        switch (mode) {
+        case ServerSort::Ping: {
+            const int left = pingOf(a);
+            const int right = pingOf(b);
+            if (left != right) return left < right;
+            return false;
+        }
+        case ServerSort::Name:
+            return nameOf(a) < nameOf(b);
+        case ServerSort::Country: {
+            const std::string left = countryOf(a);
+            const std::string right = countryOf(b);
+            if (left != right) return left < right;
+            return nameOf(a) < nameOf(b);
+        }
+        case ServerSort::Default:
+            return false;
+        }
+        return false;
+    });
+}
+
 const char* protocolLabel(Protocol p) {
     switch (p) {
     case Protocol::Vless:       return "VLESS";
@@ -82,6 +151,16 @@ const char* dnsAddress(RemoteDns d) {
     case RemoteDns::Quad9:      return "9.9.9.9";
     }
     return "1.1.1.1";
+}
+
+const char* transportKey(Transport t) {
+    return t == Transport::Proxy ? "PROXY" : "TUNNEL";
+}
+
+bool transportFromKey(const std::string& key, Transport& out) {
+    if (key == "TUNNEL") { out = Transport::Tunnel; return true; }
+    if (key == "PROXY")  { out = Transport::Proxy;  return true; }
+    return false;
 }
 
 const char* dnsKey(RemoteDns d) {

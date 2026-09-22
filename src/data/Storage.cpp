@@ -52,6 +52,8 @@ std::string toJson(const AppState& state) {
     Json root = Json::object();
     root["version"] = 1;
     root["selectedId"] = state.selectedId;
+    root["lastConnectedId"] = state.lastConnectedId;
+    root["favorites"] = std::vector<std::string>(state.favorites.begin(), state.favorites.end());
 
     Json servers = Json::array();
     for (const Server& s : state.servers) {
@@ -93,9 +95,12 @@ std::string toJson(const AppState& state) {
     root["routing"] = routing;
 
     Json settings = Json::object();
+    settings["transport"] = transportKey(state.settings.transport);
+    settings["sort"] = serverSortKey(state.settings.sort);
     settings["ipv6"] = state.settings.ipv6;
     settings["dns"] = dnsKey(state.settings.dns);
     settings["autoConnect"] = state.settings.autoConnect;
+    settings["killSwitch"] = state.settings.killSwitch;
     root["settings"] = settings;
 
     return root.dump(2);
@@ -166,13 +171,26 @@ AppState fromJson(const std::string& text) {
     auto settingsIt = root.find("settings");
     if (settingsIt != root.end() && settingsIt->is_object()) {
         const Json& s = *settingsIt;
+        transportFromKey(str(s, "transport"), state.settings.transport);
+        serverSortFromKey(str(s, "sort"), state.settings.sort);
         state.settings.ipv6 = boolean(s, "ipv6", false);
         dnsFromKey(str(s, "dns"), state.settings.dns);
         state.settings.autoConnect = boolean(s, "autoConnect", false);
+        state.settings.killSwitch = boolean(s, "killSwitch", false);
     }
 
     std::string selected = str(root, "selectedId", kAutoServerId);
     if (selected == kAutoServerId || serverIds.count(selected)) state.selectedId = selected;
+
+    // сервер мог исчезнуть из подписки, тогда и помнить нечего
+    const std::string last = str(root, "lastConnectedId");
+    if (serverIds.count(last)) state.lastConnectedId = last;
+
+    // Звездочки держим только для тех серверов, что реально есть: иначе файл
+    // пухнет от id серверов, которые панель выкинула год назад.
+    for (const std::string& id : strings(root, "favorites")) {
+        if (serverIds.count(id)) state.favorites.insert(id);
+    }
     return state;
 }
 

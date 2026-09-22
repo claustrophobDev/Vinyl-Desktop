@@ -39,17 +39,27 @@ public:
 
     // какой сервер реально пойдет в ядро: выбранный или лучший по пингу
     bool pickServer(Server& out) const;
+    // Что отдать ядру целиком. На конкретном сервере это он один, на автовыборе —
+    // лучшие по пингу, из которых ядро дальше выбирает само.
+    std::vector<Server> pickGroup(size_t limit) const;
     bool findServer(const std::string& id, Server& out) const;
 
     // серверы
     void addFromText(const std::string& text);
     void deleteServer(const std::string& id);
     void select(const std::string& id);
+    void toggleFavorite(const std::string& id);
+    void setSort(ServerSort sort);
     void pingAll();
+    // туннель поднялся: запоминаем на чем, чтобы автовыбор не начинал с нуля
+    void rememberConnected(const std::string& id);
 
     // подписки
-    void refresh(const std::string& subId);
+    // quiet: обновление по таймеру, без всплывающих сообщений
+    void refresh(const std::string& subId, bool quiet = false);
     void refreshAll();
+    // обновляет только те, что давно не обновлялись. зовется на старте и по таймеру
+    void refreshStale();
     void deleteSubscription(const std::string& subId);
 
     // маршруты
@@ -61,9 +71,22 @@ public:
     void setDirectRuSites(bool on);
 
     // настройки
+    void setTransport(Transport transport);
     void setIpv6(bool on);
+    void setKillSwitch(bool on);
     void setDns(RemoteDns dns);
     void setAutoConnect(bool on);
+
+    // "а точно ли работает": спрашиваем внешний сервис, откуда нас видно.
+    // только по нажатию человека, сами не ходим
+    void checkWhereAmI();
+    std::string whereAmI() const;
+    bool checkingWhere() const;
+
+    // проверка новой версии на гитхабе, результат забирают геттерами ниже
+    void checkUpdate();
+    std::string updateVersion() const;
+    std::string updateUrl() const;
 
     // после смены маршрутов надо переподключиться чтобы применилось
     bool needReconnect() const { return needReconnect_.load(); }
@@ -91,6 +114,11 @@ private:
     bool pinging_ = false;
     bool savePending_ = false;
     std::atomic<bool> needReconnect_{ false };
+
+    std::string whereAmI_;
+    bool checkingWhere_ = false;
+    std::string updateVersion_;
+    std::string updateUrl_;
 
     std::function<void()> onChanged_;
     std::function<void(const std::string&)> onMessage_;

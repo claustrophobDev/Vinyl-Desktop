@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,26 @@ struct Routing {
     bool directRuSites = false;
 };
 
+// Чем ловим трафик. Туннель заворачивает вообще все, но для своего сетевого адаптера
+// нужны права администратора. Системный прокси работает без прав, зато его видят
+// только те программы, которые уважают настройки прокси винды.
+enum class Transport { Tunnel, Proxy };
+
+const char* transportKey(Transport t);
+bool transportFromKey(const std::string& key, Transport& out);
+
+// Чем сортируем список серверов. Default — как прислала панель: там свой порядок,
+// и людям, которые к нему привыкли, ломать его не надо.
+enum class ServerSort { Default, Ping, Name, Country };
+
+const char* serverSortKey(ServerSort s);
+bool serverSortFromKey(const std::string& key, ServerSort& out);
+
+// Порядок строк: избранные всегда сверху, остальные по выбранному признаку.
+// pings: id -> миллисекунды, ноль и отрицательные значения означают "не ответил".
+void sortServers(const std::vector<Server>& servers, std::vector<size_t>& indexes, ServerSort mode,
+                 const std::map<std::string, int>& pings, const std::set<std::string>& favorites);
+
 enum class RemoteDns { Cloudflare, Google, Quad9 };
 
 const char* dnsTitle(RemoteDns d);
@@ -59,9 +81,13 @@ const char* dnsKey(RemoteDns d);
 bool dnsFromKey(const std::string& key, RemoteDns& out);
 
 struct Settings {
+    Transport transport = Transport::Tunnel;
+    ServerSort sort = ServerSort::Default;
     bool ipv6 = false;
     RemoteDns dns = RemoteDns::Cloudflare;
     bool autoConnect = false;
+    // пока туннель поднимается заново, не выпускать трафик мимо него
+    bool killSwitch = false;
 };
 
 // сервер который выбирается сам по лучшему пингу
@@ -71,6 +97,12 @@ struct AppState {
     std::vector<Server> servers;
     std::vector<Subscription> subscriptions;
     std::string selectedId = kAutoServerId;
+    // последний сервер, на котором туннель реально поднялся. на холодном старте
+    // автовыбор берет его: пингов еще нет, а первый в списке бывает и самый медленный
+    std::string lastConnectedId;
+    // id серверов, которые человек пометил звездочкой. живут отдельно от самих серверов,
+    // потому что список при обновлении подписки пересобирается заново
+    std::set<std::string> favorites;
     Routing routing;
     Settings settings;
 };

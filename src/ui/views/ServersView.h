@@ -11,6 +11,7 @@ public:
 private:
     void prepare(const ViewContext& c);
     bool dirty_ = true;
+    ServerSort sort_ = ServerSort::Default;
     std::wstring search_;
     std::map<std::string, std::vector<size_t>> groups_;
     std::vector<size_t> manual_;

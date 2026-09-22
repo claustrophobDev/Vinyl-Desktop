@@ -4,9 +4,10 @@ project(Vinyl LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# просить права админа при запуске. для tun интерфейса они нужны обязательно
-# на время отладки можно выключить, чтобы не ловить uac на каждый запуск
-option(VINYL_REQUIRE_ADMIN "запрашивать права администратора" ON)
+# Права нужны только туннелю, и программа просит их сама в момент подключения.
+# Поэтому манифест обычный: окно открывается без UAC, а режим системного прокси
+# работает вообще без прав.
+option(VINYL_REQUIRE_ADMIN "просить права администратора сразу при запуске" OFF)
 
 # сторонние заголовки лежат отдельно от проекта, чтобы не таскать их в гит
 set(VINYL_DEPS_DIR "E:/dev/deps" CACHE PATH "папка со сторонними библиотеками")
@@ -24,12 +25,18 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_library(vinyl_core STATIC
     src/app/AppModel.cpp
     src/app/Autostart.cpp
+    src/app/Elevation.cpp
+    src/app/SystemProxy.cpp
     src/app/Install.cpp
     src/app/Log.cpp
     src/app/Paths.cpp
     src/app/Processes.cpp
     src/net/Http.cpp
+    src/net/Ipv6.cpp
     src/net/Ping.cpp
+    src/net/Ports.cpp
+    src/net/Update.cpp
+    src/net/Whoami.cpp
     src/vpn/Stats.cpp
     src/core/Text.cpp
     src/core/Flags.cpp
@@ -58,7 +65,8 @@ target_compile_definitions(vinyl_core PUBLIC
 
 target_compile_options(vinyl_core PUBLIC /utf-8 /Zc:__cplusplus /W4 /permissive-)
 
-target_link_libraries(vinyl_core PUBLIC bcrypt shlwapi shell32 ole32 advapi32 winhttp ws2_32)
+target_link_libraries(vinyl_core PUBLIC bcrypt shlwapi shell32 ole32 oleaut32 advapi32 winhttp ws2_32
+                                        iphlpapi taskschd secur32 wininet)
 
 configure_file(res/app.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/app.manifest @ONLY)
 
@@ -68,6 +76,7 @@ add_executable(vinyl WIN32
     src/ui/MainWindow.cpp
     src/ui/Painter.cpp
     src/ui/Widgets.cpp
+    src/ui/views/ConnectionsView.cpp
     src/ui/views/HomeView.cpp
     src/ui/views/RoutesView.cpp
     src/ui/views/ServersView.cpp
@@ -113,6 +122,10 @@ add_test(NAME logic COMMAND vinyl_tests)
 add_test(NAME core_stop COMMAND vinyl_check --stoptest)
 set_tests_properties(core_stop PROPERTIES SKIP_RETURN_CODE 2)
 
+# двадцать кругов подъема и остановки подряд: ищем залипания и утечку хендлов
+add_test(NAME core_stress COMMAND vinyl_check --stress 20)
+set_tests_properties(core_stress PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 180)
+
 add_executable(vinyl_runtime_tests tests/RuntimeTests.cpp)
 target_link_libraries(vinyl_runtime_tests PRIVATE vinyl_core)
 # Тест модели пишет свое состояние рядом с exe, отдельно от настроек приложения.
@@ -121,7 +134,9 @@ add_test(NAME runtime COMMAND vinyl_runtime_tests)
 set_tests_properties(runtime PROPERTIES TIMEOUT 20)
 
 add_executable(vinyl_render_tests tests/RenderTests.cpp src/ui/Painter.cpp src/ui/Widgets.cpp
-    src/ui/FlagPainter.cpp src/ui/views/ServersView.cpp)
+    src/ui/FlagPainter.cpp src/ui/views/ServersView.cpp src/ui/views/HomeView.cpp
+    src/ui/views/ConnectionsView.cpp
+    src/ui/views/RoutesView.cpp src/ui/views/SettingsView.cpp)
 target_link_libraries(vinyl_render_tests PRIVATE vinyl_core d2d1 dwrite user32 gdi32)
 add_test(NAME render COMMAND vinyl_render_tests)
 set_tests_properties(render PROPERTIES TIMEOUT 20)

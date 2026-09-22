@@ -617,26 +617,31 @@ ParsedLink parse(const std::string& link) {
     throw LinkError("Неизвестный тип ссылки");
 }
 
-Proxy toProxy(const std::string& link) {
+Proxy toProxy(const std::string& link, const std::string& tag) {
     ParsedLink parsed = parse(link);
     if (parsed.outbound.is_null()) {
         throw NotSupportedError(parsed.unsupported.empty() ? "Сервер не поддерживается" : parsed.unsupported);
     }
     Proxy proxy;
     proxy.json = parsed.outbound;
+    if (!tag.empty()) proxy.json["tag"] = tag;
     proxy.isEndpoint = parsed.isEndpoint;
     return proxy;
 }
 
 bool toServer(const std::string& link, const std::string& subId, Server& out) {
+    // Исходную ссылку сохраняем без изменений. Поврежденные байты в ней нельзя
+    // молча заменять: это мог бы быть пароль или адрес, а JSON их не сохранит.
+    if (!text::isValidUtf8(link)) return false;
     ParsedLink parsed;
     try {
         parsed = parse(link);
     } catch (const std::exception&) {
         return false;
     }
+    if (!text::isValidUtf8(parsed.host)) return false;
 
-    std::string name = text::trim(parsed.name);
+    std::string name = text::trim(text::sanitizeUtf8(parsed.name));
     if (name.empty()) name = std::string(protocolLabel(parsed.protocol)) + " " + parsed.host;
 
     std::string flag;
@@ -651,7 +656,7 @@ bool toServer(const std::string& link, const std::string& subId, Server& out) {
     out.link = text::trim(link);
     out.flag = flag;
     out.subscriptionId = subId;
-    out.unsupported = parsed.unsupported;
+    out.unsupported = text::sanitizeUtf8(parsed.unsupported);
     return true;
 }
 

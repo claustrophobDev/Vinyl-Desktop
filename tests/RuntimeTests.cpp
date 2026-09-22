@@ -11,9 +11,11 @@
 
 #include "app/AppModel.h"
 #include "app/Paths.h"
+#include "core/LinkParser.h"
 #include "data/Storage.h"
 #include "net/Http.h"
 #include "net/Ping.h"
+#include "net/Ports.h"
 #include "ui/Actions.h"
 
 using namespace std::chrono_literals;
@@ -69,7 +71,6 @@ public:
                 shutdown(client, SD_BOTH);
                 closesocket(client);
                 finished.store(true);
-                return;
             }
         });
     }
@@ -93,9 +94,174 @@ bool waitFor(const std::function<bool()>& ready) {
     return ready();
 }
 
-std::string response(const std::string& body) {
+std::string response(const std::string& body, const std::string& title = "Test", const std::string& userInfo = "") {
     return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) +
-           "\r\nprofile-title: Test\r\n\r\n" + body;
+           "\r\nprofile-title: " + title + "\r\nsubscription-userinfo: " + userInfo + "\r\n\r\n" + body;
+}
+
+bool serializable(const AppState& state) {
+    try {
+        Storage::toJson(state);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void testImportPersistence() {
+    paths::ensureDataDir();
+    check(Storage::save(AppState{}), "reset state before malformed names");
+    const std::string link = "trojan://password@127.0.0.1:443#%FF";
+    const auto mixed = LinkParser::parseSubscription("trojan://bad\xFF@127.0.0.1:443#Broken\n" + link, "");
+    check(mixed.size() == 1 && mixed.front().link == link, "invalid UTF-8 credentials rejected without losing valid servers");
+    {
+        AppModel model;
+        model.load();
+        model.addFromText(link);
+        check(model.state().servers.size() == 1, "import server with malformed display name");
+        check(serializable(model.state()), "malformed server name cannot prevent saving");
+        model.setIpv6(true);
+        model.stop();
+        const auto saved = Storage::load();
+        check(saved.servers.size() == 1 && saved.settings.ipv6, "server and later settings survive restart");
+        if (!saved.servers.empty()) check(saved.servers.front().link == link, "original connection link preserved");
+    }
+    {
+        LocalServer server([&](const std::string&) {
+            std::this_thread::sleep_for(150ms);
+            return response(link, "base64:/w==", "upload=-1; download=18446744073709551617; total=42; expire=-1");
+        });
+        AppModel model;
+        model.load();
+        model.addFromText(server.url() + "/subscription#%FF");
+        check(serializable(model.state()), "malformed subscription URL title cannot prevent saving");
+        check(waitFor([&] { return model.refreshing().empty(); }), "malformed title subscription completes");
+        check(model.state().servers.size() == 2, "malformed title does not discard subscription servers");
+        check(serializable(model.state()), "malformed base64 title cannot prevent saving");
+        const auto state = model.state();
+        check(state.subscriptions.size() == 1, "subscription retained after malformed metadata");
+        if (!state.subscriptions.empty()) {
+            const auto& sub = state.subscriptions.front();
+            check(sub.uploadBytes == 0 && sub.downloadBytes == 0 && sub.totalBytes == 42 && sub.expireAt == 0,
+                  "negative and overflowing subscription counters ignored");
+        }
+        model.stop();
+        check(Storage::load().servers.size() == 2, "subscription and manual server survive restart");
+    }
+    check(Storage::save(AppState{}), "reset state after malformed names");
+}
+
+// Подписки протухают: панель меняет серверы, а человек об этом не знает.
+// Проверяем, что по таймеру обновляются только залежавшиеся, а свежие не трогаем.
+void testStaleRefresh() {
+    paths::ensureDataDir();
+    check(Storage::save(AppState{}), "reset state before stale refresh");
+    const std::string link = "trojan://password@127.0.0.1:443#Local";
+    std::atomic<int> hits{ 0 };
+    LocalServer server([&](const std::string&) {
+        hits.fetch_add(1);
+        return response(link);
+    });
+
+    {
+        AppModel model;
+        model.load();
+        model.addFromText(server.url() + "/subscription");
+        check(waitFor([&] { return hits.load() >= 1 && model.refreshing().empty(); }), "subscription fetched on import");
+        const int afterImport = hits.load();
+        model.refreshStale();
+        std::this_thread::sleep_for(150ms);
+        check(hits.load() == afterImport, "fresh subscription is left alone");
+        model.stop();
+    }
+
+    {
+        AppState state = Storage::load();
+        check(state.subscriptions.size() == 1, "subscription persisted");
+        if (!state.subscriptions.empty()) state.subscriptions.front().updatedAt = 1;
+        check(Storage::save(state), "subscription aged on disk");
+    }
+
+    {
+        const int before = hits.load();
+        AppModel model;
+        model.load();
+        int messages = 0;
+        model.onMessage([&](const std::string&) { ++messages; });
+        model.refreshStale();
+        check(waitFor([&] { return hits.load() > before; }), "stale subscription refreshed by itself");
+        check(waitFor([&] { return model.refreshing().empty(); }), "background refresh completes");
+        check(messages == 0, "background refresh stays silent");
+        model.stop();
+    }
+    check(Storage::save(AppState{}), "reset state after stale refresh");
+}
+
+// Рядом может работать другой клиент на sing-box: порт должен подбираться, а не
+// приводить к падению ядра на старте.
+void testFreePort() {
+    LocalServer taken([](const std::string&) { return std::string(); });
+    check(net::freePort(taken.port, 1) == 0, "busy port is not offered");
+    const int neighbour = net::freePort(taken.port, 5);
+    check(neighbour > taken.port, "busy port is skipped for a neighbour");
+    check(net::freePort(neighbour, 1) == neighbour, "free port is returned as is");
+    check(net::freePort(0, 1) == 0, "invalid port range returns nothing");
+}
+
+// Холодный старт без пингов: автовыбор должен брать сервер, на котором в прошлый раз
+// все получилось, а не первый попавшийся.
+void testAutoPick() {
+    paths::ensureDataDir();
+    check(Storage::save(AppState{}), "reset state before auto pick");
+    std::string secondId;
+    {
+        AppModel model;
+        model.load();
+        model.addFromText("trojan://password@127.0.0.1:443#First\n"
+                          "trojan://password@127.0.0.2:443#Second");
+        const auto state = model.state();
+        check(state.servers.size() == 2, "two servers imported");
+        if (state.servers.size() != 2) return;
+
+        Server picked;
+        check(model.pickServer(picked), "auto picks something without pings");
+        check(picked.id == state.servers.front().id, "without memory the first server is taken");
+
+        secondId = state.servers.back().id;
+        model.rememberConnected(secondId);
+        check(model.pickServer(picked), "auto picks after remembering");
+        check(picked.id == secondId, "auto prefers the server that worked last time");
+
+        // звездочка живет отдельно от списка серверов и переживает перезапуск
+        model.toggleFavorite(secondId);
+        check(model.state().favorites.count(secondId) == 1, "favorite set");
+        model.toggleFavorite(secondId);
+        check(model.state().favorites.empty(), "favorite toggled off");
+        model.toggleFavorite(secondId);
+        model.stop();
+    }
+    {
+        AppModel model;
+        model.load();
+        Server picked;
+        check(model.pickServer(picked), "auto picks after restart");
+        check(picked.id == secondId, "remembered server survives restart");
+        check(model.state().favorites.count(secondId) == 1, "favorite survives restart");
+        model.stop();
+    }
+    check(Storage::save(AppState{}), "reset state after auto pick");
+}
+
+void testIdleShutdown() {
+    // Создание и немедленное закрытие состязаются с переходом saveWorker в ожидание.
+    // CTest ограничивает весь тест по времени и обнаружит потерянное пробуждение.
+    for (int i = 0; i < 300; ++i) {
+        AppModel model;
+        if (i % 2) std::this_thread::yield();
+        model.stop();
+        model.stop();
+    }
+    check(true, "idle model shutdown completes repeatedly");
 }
 
 void testHttp() {
@@ -203,6 +369,11 @@ int main() {
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
     testHttp();
     testModel();
+    testImportPersistence();
+    testStaleRefresh();
+    testFreePort();
+    testAutoPick();
+    testIdleShutdown();
     WSACleanup();
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

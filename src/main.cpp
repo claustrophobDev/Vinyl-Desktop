@@ -1,12 +1,43 @@
 #include <windows.h>
+#include <shellapi.h>
+
+#include <string>
 
 #include "ui/MainWindow.h"
+#include "app/Elevation.h"
 #include "app/Install.h"
 #include "app/Log.h"
 #include "app/Paths.h"
+#include "app/SystemProxy.h"
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR commandLine, int cmdShow) {
-    const bool preview = commandLine && wcscmp(commandLine, L"--preview") == 0;
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
+    bool preview = false;   // отладочный запуск рядом с настоящим
+    bool tray = false;      // так нас зовет автозапуск: окно не показываем
+    bool connectNow = false;
+    DWORD takeover = 0;     // pid экземпляра, который сейчас закрывается ради нас
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; argv != nullptr && i < argc; i++) {
+        const std::wstring arg = argv[i];
+        if (arg == L"--preview") preview = true;
+        else if (arg == L"--tray") tray = true;
+        else if (arg == L"--connect") connectNow = true;
+        else if (arg == L"--takeover" && i + 1 < argc) takeover = (DWORD)_wtoi(argv[++i]);
+    }
+    if (argv) LocalFree(argv);
+
+    // Нас перезапустили с правами администратора. Старый экземпляр уже закрывается,
+    // но мьютекс и туннель он отпустит не мгновенно, поэтому ждем.
+    if (takeover != 0) {
+        elevation::markRelaunched();
+        HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, takeover);
+        if (previous != nullptr) {
+            WaitForSingleObject(previous, 10000);
+            CloseHandle(previous);
+        }
+    }
+
     // второй экземпляр не запускаем, просто показываем уже открытое окно
     HANDLE once = CreateMutexW(nullptr, TRUE, preview ? L"VinylDesktopPreview" : L"VinylDesktopSingleInstance");
     if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -21,7 +52,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR commandLine, int cmdShow) {
 
     paths::ensureDataDir();
     applog::open();
-    applog::line("запуск");
+    applog::line(tray ? "запуск в трее" : "запуск");
+
+    // в прошлый раз ядро могли прибить вместе с настройками прокси в системе
+    sysproxy::clearIfOurs();
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
@@ -33,7 +67,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR commandLine, int cmdShow) {
         MessageBoxW(nullptr, L"Не удалось создать окно", L"Vinyl", MB_ICONERROR);
         return 1;
     }
-    win.show(cmdShow);
+    win.show(tray ? SW_HIDE : cmdShow);
+    if (connectNow) win.startConnect();
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

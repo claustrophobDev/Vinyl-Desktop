@@ -22,8 +22,8 @@ struct FontSpec {
 
 // размеры один в один с мобильной типографикой
 const FontSpec kFonts[(int)Font::Count] = {
-    { Family::Display, 46.f, DWRITE_FONT_WEIGHT_LIGHT,      -1.6f },   // Display
-    { Family::Display, 29.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.7f },   // Headline
+    { Family::Display, 42.f, DWRITE_FONT_WEIGHT_LIGHT,      -1.2f },   // Display
+    { Family::Display, 28.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.6f },   // Headline
     { Family::Display, 20.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.3f },   // TitleLarge
     { Family::Text,    16.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -0.1f },   // TitleMedium
     { Family::Text,    15.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // BodyLarge
@@ -34,6 +34,7 @@ const FontSpec kFonts[(int)Font::Count] = {
     { Family::Icon,    16.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // Icon
     { Family::Emoji,   20.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // Emoji
     { Family::Mono,    11.f, DWRITE_FONT_WEIGHT_NORMAL,      0.0f },   // Mono
+    { Family::Display, 52.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,  -1.9f },   // Hero
 };
 
 struct FamilyChoice {
@@ -131,6 +132,7 @@ bool Painter::makeFonts() {
 void Painter::discard() {
     gradients_.clear();
     glows_.clear();
+    transforms_.clear();
     clips_.clear();
     clipDepth_ = 0;
     layerDepth_ = 0;
@@ -166,6 +168,7 @@ void Painter::begin(const D2D1_COLOR_F& clear) {
     layerDepth_ = 0;
     dx_ = 0.f;
     dy_ = 0.f;
+    transforms_.clear();
 }
 
 bool Painter::end() {
@@ -260,7 +263,7 @@ ID2D1LinearGradientBrush* Painter::gradient(const D2D1_COLOR_F& from, const D2D1
     if (FAILED(rt_->CreateLinearGradientBrush(
         D2D1::LinearGradientBrushProperties(D2D1::Point2F(), D2D1::Point2F(1.f, 0.f)),
         collection.Get(), item.brush.GetAddressOf()))) return nullptr;
-    if (gradients_.size() >= 24) gradients_.erase(gradients_.begin());
+    if (gradients_.size() >= 96) gradients_.erase(gradients_.begin());
     gradients_.push_back(std::move(item));
     return gradients_.back().brush.Get();
 }
@@ -427,6 +430,20 @@ void Painter::line(D2D1_POINT_2F a, D2D1_POINT_2F b, const D2D1_COLOR_F& color, 
     if (!rt_) return;
     brush_->SetColor(color);
     rt_->DrawLine(a, b, brush_.Get(), width);
+}
+
+void Painter::pushTransform(const D2D1_MATRIX_3X2_F& transform) {
+    if (!rt_) return;
+    D2D1_MATRIX_3X2_F current;
+    rt_->GetTransform(&current);
+    transforms_.push_back(current);
+    rt_->SetTransform(transform * current);
+}
+
+void Painter::popTransform() {
+    if (!rt_ || transforms_.empty()) return;
+    rt_->SetTransform(transforms_.back());
+    transforms_.pop_back();
 }
 
 void Painter::glow(D2D1_POINT_2F center, float radius, const D2D1_COLOR_F& color, float strength) {

@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <cstring>
 
+#include "app/Autostart.h"
 #include "app/Log.h"
 #include "app/Paths.h"
 
@@ -85,15 +87,16 @@ bool isRegistered() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
 
-    // папку могли перенести, тогда запись в реестре врет и ее надо обновить
-    wchar_t buf[MAX_PATH * 2] = {};
-    DWORD size = sizeof(buf);
-    DWORD type = 0;
-    bool same = false;
-    if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<BYTE*>(buf), &size) == ERROR_SUCCESS
-        && type == REG_SZ) {
-        same = paths::exeDir() == buf;
-    }
+    // Обновляем сведения и после замены exe на новую версию в прежней папке.
+    // RegGetValue гарантирует завершающий ноль даже для некорректной REG_SZ.
+    const auto matches = [key](const wchar_t* name, const std::wstring& expected) {
+        wchar_t value[MAX_PATH * 2] = {};
+        DWORD size = sizeof(value);
+        return RegGetValueW(key, nullptr, name, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS
+            && expected == value;
+    };
+    const bool same = matches(L"InstallLocation", paths::exeDir())
+        && matches(L"DisplayVersion", std::wstring(kVersion, kVersion + std::strlen(kVersion)));
     RegCloseKey(key);
     return same;
 }
@@ -127,6 +130,9 @@ bool registerApp() {
 bool unregisterApp() {
     std::wstring link = shortcutPath();
     if (!link.empty()) DeleteFileW(link.c_str());
+    // задача автозапуска живет отдельно от нашей ветки реестра, иначе осталась бы
+    // висеть в планировщике и пыталась запускать удаленную программу
+    autostart::set(false);
     return RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey) == ERROR_SUCCESS;
 }
 

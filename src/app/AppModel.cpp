@@ -14,7 +14,10 @@
 #include "core/Text.h"
 #include "data/Storage.h"
 #include "net/Http.h"
+#include "net/Ipv6.h"
 #include "net/Ping.h"
+#include "net/Update.h"
+#include "net/Whoami.h"
 #include "ui/Format.h"
 
 namespace {
@@ -26,7 +29,7 @@ std::map<std::string, long long> parseUserInfo(const std::string& header) {
         std::string key = text::lower(text::trim(text::before(part, "=", part)));
         std::string value = text::trim(text::after(part, "=", ""));
         if (key.empty() || value.empty()) continue;
-        out[key] = text::toLong(value, 0);
+        out[key] = std::max(0ll, text::toLong(value, 0));
     }
     return out;
 }
@@ -36,9 +39,9 @@ std::string parseTitle(const std::string& header) {
     if (value.empty()) return std::string();
     if (text::startsWith(value, "base64:")) {
         std::string decoded;
-        if (text::fromBase64(value.substr(7), decoded)) return text::trim(decoded);
+        if (text::fromBase64(value.substr(7), decoded)) return text::trim(text::sanitizeUtf8(decoded));
     }
-    return value;
+    return text::sanitizeUtf8(value);
 }
 
 bool looksLikeSubscription(const std::string& line) {
@@ -64,9 +67,11 @@ AppModel::~AppModel() {
 }
 
 void AppModel::stop() {
-    if (stopping_.exchange(true)) return;
     {
-        std::lock_guard<std::mutex> lock(queueMutex_);
+        // Флаг меняется под обоими mutex ожидания: иначе saveWorker может
+        // заснуть между проверкой stopping_ и notify_all и навсегда задержать join.
+        std::scoped_lock lock(queueMutex_, mutex_);
+        if (stopping_.exchange(true)) return;
         queue_.clear();
         pingQueue_.clear();
     }
@@ -208,6 +213,47 @@ void AppModel::pruneServersLocked() {
     std::erase_if(pings_, [&ids](const auto& entry) { return !ids.count(entry.first); });
 }
 
+std::vector<Server> AppModel::pickGroup(size_t limit) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Server> out;
+    if (state_.servers.empty() || limit == 0) return out;
+
+    if (state_.selectedId != kAutoServerId) {
+        for (const Server& server : state_.servers) {
+            if (server.id == state_.selectedId && server.unsupported.empty()) {
+                out.push_back(server);
+                break;
+            }
+        }
+        return out;
+    }
+
+    std::vector<size_t> indexes;
+    for (size_t i = 0; i < state_.servers.size(); ++i) {
+        if (state_.servers[i].unsupported.empty()) indexes.push_back(i);
+    }
+    sortServers(state_.servers, indexes, ServerSort::Ping, pings_, state_.favorites);
+
+    // Сервер, на котором все работало в прошлый раз, в группе должен быть обязательно:
+    // на холодном старте пингов еще нет, и без этого он мог бы туда не попасть.
+    if (!state_.lastConnectedId.empty()) {
+        auto known = std::find_if(indexes.begin(), indexes.end(), [&](size_t i) {
+            return state_.servers[i].id == state_.lastConnectedId;
+        });
+        if (known != indexes.end() && (size_t)std::distance(indexes.begin(), known) >= limit) {
+            const size_t keep = *known;
+            indexes.erase(known);
+            indexes.insert(indexes.begin(), keep);
+        }
+    }
+
+    for (size_t i : indexes) {
+        if (out.size() >= limit) break;
+        out.push_back(state_.servers[i]);
+    }
+    return out;
+}
+
 bool AppModel::findServer(const std::string& id, Server& out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const Server& s : state_.servers) {
@@ -226,6 +272,17 @@ bool AppModel::pickServer(Server& out) const {
     if (state_.selectedId != kAutoServerId) {
         for (const Server& s : state_.servers) {
             if (s.id == state_.selectedId && s.unsupported.empty()) {
+                out = s;
+                return true;
+            }
+        }
+    }
+
+    // Пингов еще нет (холодный старт, автоподключение): берем тот, на котором в прошлый
+    // раз все получилось. Иначе выбор свелся бы к "первый в списке".
+    if (pings_.empty() && !state_.lastConnectedId.empty()) {
+        for (const Server& s : state_.servers) {
+            if (s.id == state_.lastConnectedId && s.unsupported.empty()) {
                 out = s;
                 return true;
             }
@@ -304,7 +361,7 @@ void AppModel::addFromText(const std::string& text) {
     std::string url;
     for (const std::string& line : ::text::split(body, '\n')) {
         std::string item = ::text::trim(line);
-        if (looksLikeSubscription(item)) {
+        if (looksLikeSubscription(item) && ::text::isValidUtf8(item)) {
             url = item;
             break;
         }
@@ -329,7 +386,7 @@ void AppModel::addFromText(const std::string& text) {
             sub.id = id;
             sub.url = url;
             // после решетки панели обычно пишут название подписки, до первого обновления берем его
-            std::string title = ::text::trim(::text::urlDecode(::text::after(url, "#", "")));
+            std::string title = ::text::trim(::text::sanitizeUtf8(::text::urlDecode(::text::after(url, "#", ""))));
             sub.name = title.empty() ? "Подписка" : title;
             state_.subscriptions.push_back(sub);
             saveLocked();
@@ -339,7 +396,7 @@ void AppModel::addFromText(const std::string& text) {
     refresh(id);
 }
 
-void AppModel::refresh(const std::string& subId) {
+void AppModel::refresh(const std::string& subId, bool quiet) {
     std::string url;
     uint64_t version = 0;
     {
@@ -358,7 +415,7 @@ void AppModel::refresh(const std::string& subId) {
     }
     changed();
 
-    if (!post([this, subId, url, version] {
+    if (!post([this, subId, url, version, quiet] {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = refreshVersions_.find(subId);
@@ -413,7 +470,8 @@ void AppModel::refresh(const std::string& subId) {
             refreshing_.erase(subId);
         }
         applog::line("подписка обновлена: " + message);
-        say(message);
+        // фоновое обновление не дергает человека: он его не просил
+        if (!quiet) say(message);
         changed();
     })) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -429,6 +487,22 @@ void AppModel::refreshAll() {
         for (const Subscription& sub : state_.subscriptions) ids.push_back(sub.id);
     }
     for (const std::string& id : ids) refresh(id);
+}
+
+void AppModel::refreshStale() {
+    // Раз в несколько часов панель успевает поменять список серверов, а человек об этом
+    // не знает: у него просто перестает подключаться. Обновляем сами, молча.
+    const long long maxAge = 6 * 60 * 60 * 1000ll;
+    const long long now = fmt::nowMs();
+
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const Subscription& sub : state_.subscriptions) {
+            if (sub.updatedAt <= 0 || now - sub.updatedAt > maxAge) ids.push_back(sub.id);
+        }
+    }
+    for (const std::string& id : ids) refresh(id, true);
 }
 
 void AppModel::deleteSubscription(const std::string& subId) {
@@ -522,6 +596,99 @@ void AppModel::pingAll() {
     }
 }
 
+void AppModel::checkWhereAmI() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (checkingWhere_) return;
+        checkingWhere_ = true;
+        whereAmI_.clear();
+    }
+    changed();
+
+    if (!post([this] {
+        whoami::Where where = whoami::check(&stopping_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            checkingWhere_ = false;
+            if (stopping_.load()) return;
+            whereAmI_ = where.ok ? (where.country.empty() ? where.ip : where.ip + " · " + where.country)
+                                 : where.error;
+        }
+        changed();
+    })) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        checkingWhere_ = false;
+    }
+}
+
+std::string AppModel::whereAmI() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return whereAmI_;
+}
+
+bool AppModel::checkingWhere() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return checkingWhere_;
+}
+
+void AppModel::checkUpdate() {
+    post([this] {
+        update::Info info = update::check(&stopping_);
+        if (!info.found) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_.load()) return;
+            updateVersion_ = info.version;
+            updateUrl_ = info.url;
+        }
+        changed();
+    });
+}
+
+std::string AppModel::updateVersion() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return updateVersion_;
+}
+
+std::string AppModel::updateUrl() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return updateUrl_;
+}
+
+void AppModel::toggleFavorite(const std::string& id) {
+    if (id.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = state_.favorites.find(id);
+        if (it == state_.favorites.end()) state_.favorites.insert(id);
+        else state_.favorites.erase(it);
+        saveLocked();
+    }
+    changed();
+}
+
+void AppModel::setSort(ServerSort sort) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.sort == sort) return;
+        state_.settings.sort = sort;
+        saveLocked();
+    }
+    // это только про вид списка, переподключаться незачем
+    changed();
+}
+
+void AppModel::rememberConnected(const std::string& id) {
+    if (id.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.lastConnectedId == id) return;
+        state_.lastConnectedId = id;
+        saveLocked();
+    }
+    changed();
+}
+
 void AppModel::setNeedReconnect(bool on) {
     needReconnect_.store(on);
     changed();
@@ -611,7 +778,31 @@ void AppModel::setIpv6(bool on) {
         state_.settings.ipv6 = on;
         saveLocked();
     }
+    // включать нечего, если провайдер ipv6 не раздает: ядро все равно поднимет туннель
+    // без него, и лучше сказать об этом сразу, чем оставить человека гадать
+    if (on && !net::hasGlobalIpv6()) say("У этой сети нет IPv6, туннель поднимется без него");
     setNeedReconnect(true);
+}
+
+void AppModel::setTransport(Transport transport) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.transport == transport) return;
+        state_.settings.transport = transport;
+        saveLocked();
+    }
+    setNeedReconnect(true);
+}
+
+void AppModel::setKillSwitch(bool on) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.killSwitch == on) return;
+        state_.settings.killSwitch = on;
+        saveLocked();
+    }
+    // переподключаться не надо: защита включается сама в момент обрыва
+    changed();
 }
 
 void AppModel::setDns(RemoteDns dns) {

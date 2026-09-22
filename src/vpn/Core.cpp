@@ -8,6 +8,9 @@
 #include "core/LinkParser.h"
 #include "core/SingBoxConfig.h"
 #include "core/Text.h"
+#include "net/Http.h"
+#include "net/Ipv6.h"
+#include "net/Ports.h"
 
 namespace {
 
@@ -123,29 +126,136 @@ void VpnCore::setState(VpnState state, const std::string& message) {
     if (callback) callback(state, message);
 }
 
-bool VpnCore::start(const Server& server, const Routing& routing, const Settings& settings) {
+namespace {
+
+// Наборы правил подключаем только если их файлы лежат рядом. Иначе ядро полезет за ними
+// в сеть прямо на старте и, не дотянувшись, откажется запускаться целиком.
+std::string readyGeoDir() {
+    const std::wstring dir = paths::geoDir();
+    for (const std::string& name : SingBoxConfig::geoFileNames()) {
+        const std::wstring file = dir + L"\\" + text::wide(name);
+        if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            applog::line("нет файла набора " + name + ", маршруты по спискам отключены");
+            return std::string();
+        }
+    }
+    return text::narrow(dir);
+}
+
+} // namespace
+
+bool VpnCore::start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings) {
+    if (servers.empty()) {
+        stop();
+        setState(VpnState::Error, "Сервер не выбран");
+        return false;
+    }
+    const Server& server = servers.front();
     if (!server.unsupported.empty()) {
         stop();
         setState(VpnState::Error, server.unsupported);
         return false;
     }
 
+    // Галка ipv6 включает адрес ipv6 на туннеле, и винда начинает считать, что ipv6 в
+    // системе есть. Если провайдер его не раздает, все что идет напрямую (рф-сайты,
+    // выбранные приложения) упирается в unreachable network и просто не открывается.
+    // Поэтому спрашиваем систему, а не только настройку.
+    Settings actual = settings;
+    if (actual.ipv6 && !net::hasGlobalIpv6()) {
+        actual.ipv6 = false;
+        applog::line("ipv6 выключен: у машины нет своего ipv6-адреса");
+    }
+
+    // Порты выбираем перед каждым запуском: рядом мог появиться другой клиент,
+    // а ядро на занятом порту просто падает и человек видит невнятную ошибку.
+    SingBoxConfig::Ports ports;
+    ports.clashApi = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
+    if (actual.transport == Transport::Proxy) {
+        ports.proxy = net::freePort(SingBoxConfig::kProxyPort, SingBoxConfig::kPortRange);
+    }
+    if (ports.clashApi == 0 || ports.proxy == 0) {
+        stop();
+        setState(VpnState::Error, "Все порты заняты другими программами");
+        return false;
+    }
+    if (ports.clashApi != SingBoxConfig::kClashApiPort) {
+        applog::line("порт api занят, берем " + std::to_string(ports.clashApi));
+    }
+    if (ports.proxy != SingBoxConfig::kProxyPort) {
+        applog::line("порт прокси занят, берем " + std::to_string(ports.proxy));
+    }
+    apiPort_.store(ports.clashApi);
+
+    // Собираем группу автовыбора. Участником может стать не каждый: wireguard в sing-box
+    // живет отдельной секцией и в группу не умеет, а часть ссылок ядро просто не понимает.
+    SingBoxConfig::Target target;
+    if (servers.size() > 1) {
+        for (const Server& item : servers) {
+            if (!item.unsupported.empty()) continue;
+            try {
+                Proxy member = LinkParser::toProxy(item.link, item.id);
+                if (member.isEndpoint) continue;
+                target.group.push_back({ item.id, member });
+            } catch (const std::exception&) {
+                continue;
+            }
+        }
+        // один участник — это уже не группа, смысла в замерах нет
+        if (target.group.size() < 2) target.group.clear();
+    }
+
     std::string config;
     try {
-        Proxy proxy = LinkParser::toProxy(server.link);
-        config = SingBoxConfig::build(proxy, routing, settings);
+        if (target.group.empty()) target.single = LinkParser::toProxy(server.link);
+        config = SingBoxConfig::build(target, routing, actual, ports, readyGeoDir());
     } catch (const std::exception& e) {
         stop();
         setState(VpnState::Error, e.what());
         return false;
     }
 
-    if (!startWithConfig(config)) return false;
-    applog::line("сервер " + server.host + ":" + std::to_string(server.port));
+    if (!startWithConfig(config, true)) return false;
+    if (target.group.empty()) {
+        applog::line("сервер " + server.host + ":" + std::to_string(server.port));
+    } else {
+        applog::line("автовыбор из " + std::to_string(target.group.size()) + ", ядро переключает само");
+    }
     return true;
 }
 
-bool VpnCore::startWithConfig(const std::string& config) {
+bool VpnCore::startBlocking(const Settings& settings) {
+    Settings actual = settings;
+    if (actual.ipv6 && !net::hasGlobalIpv6()) actual.ipv6 = false;
+
+    SingBoxConfig::Ports ports;
+    if (actual.transport == Transport::Proxy) {
+        ports.proxy = net::freePort(SingBoxConfig::kProxyPort, SingBoxConfig::kPortRange);
+        if (ports.proxy == 0) return false;
+    }
+    if (!startWithConfig(SingBoxConfig::buildBlocking(actual, ports))) return false;
+    applog::line("трафик заблокирован до восстановления связи");
+    return true;
+}
+
+bool VpnCore::waitUntilReady() {
+    // Пока api ядра молчит, туннеля еще нет: ядро успевает поднять адаптер, разобрать
+    // конфиг и стянуть геосписки. Раньше мы просто ждали 700 мс и писали "подключено",
+    // хотя сайты в этот момент еще не открывались.
+    const std::string url = "http://127.0.0.1:" + std::to_string(apiPort_.load()) + "/version";
+    const ULONGLONG deadline = GetTickCount64() + 8000;
+
+    for (;;) {
+        if (stopping_.load()) return false;
+        if (http::get(url, &stopping_, 700).ok) return true;
+        if (GetTickCount64() >= deadline) return false;
+        // ждем на процессе, а не спим: если ядро умрет, выйдем сразу
+        if (WaitForSingleObject(process_, 150) == WAIT_OBJECT_0) return false;
+    }
+}
+
+bool VpnCore::startWithConfig(const std::string& config, bool waitForApi, int apiPort) {
+    if (apiPort > 0) apiPort_.store(apiPort);
     stop();
     stopping_.store(false);
     gracefulStop_.store(false);
@@ -163,13 +273,22 @@ bool VpnCore::startWithConfig(const std::string& config) {
         return false;
     }
 
-    // весь вывод ядра пишем в свой файл, иначе он просто теряется
+    // весь вывод ядра пишем в свой файл, иначе он просто теряется.
+    // ядро пишет строчку на каждое сорванное соединение, так что на плохой сети файл
+    // разрастается быстро: раз в запуск смотрим размер и начинаем с чистого листа
+    DWORD creation = OPEN_ALWAYS;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (GetFileAttributesExW(paths::coreLogFile().c_str(), GetFileExInfoStandard, &info) &&
+        (info.nFileSizeHigh > 0 || info.nFileSizeLow > 2 * 1024 * 1024)) {
+        creation = CREATE_ALWAYS;
+    }
+
     SECURITY_ATTRIBUTES sa = {};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     logFile_ = CreateFileW(paths::coreLogFile().c_str(), FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                           creation, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile_ == INVALID_HANDLE_VALUE) logFile_ = nullptr;
 
     // ядро в job, чтобы при падении окна туннель не остался висеть в системе
@@ -231,6 +350,22 @@ bool VpnCore::startWithConfig(const std::string& config) {
         applog::line("ядро сразу вышло с кодом " + std::to_string(code) + ": " + reason);
         setState(VpnState::Error, reason);
         return false;
+    }
+
+    if (waitForApi && !waitUntilReady()) {
+        // ядро могло умереть уже на этом шаге, тогда объясняем причину
+        if (WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
+            DWORD code = 1;
+            GetExitCodeProcess(process_, &code);
+            closeProcess();
+            const std::string reason = explainCoreError();
+            applog::line("ядро вышло с кодом " + std::to_string(code) + ": " + reason);
+            setState(VpnState::Error, reason);
+            return false;
+        }
+        if (stopping_.load()) return false;
+        // живое, но молчит: туннель мог и подняться, поэтому не рубим, а пишем в лог
+        applog::line("ядро не ответило по api за 8 секунд, считаем что поднялось");
     }
 
     applog::line("ядро поднялось");

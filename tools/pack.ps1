@@ -27,7 +27,7 @@ if ($header -match 'kVersion\s*=\s*"([^"]+)"') {
 Write-Host "версия $version"
 
 # --- сборка ---
-# релиз обязательно с правами администратора, без них не поднимется tun-интерфейс
+# манифест обычный: права программа просит сама, только когда включают туннель
 if (-not $NoBuild) {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $vswhere)) {
@@ -50,7 +50,7 @@ if (-not $NoBuild) {
         }
     }
 
-    $cmd = "call `"$vcvars`" >nul 2>&1 && cmake -S . -B $Build -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DVINYL_REQUIRE_ADMIN=ON -DVINYL_DEPS_DIR=`"$($Deps -replace '\\','/')`" && cmake --build $Build"
+    $cmd = "call `"$vcvars`" >nul 2>&1 && cmake -S . -B $Build -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DVINYL_REQUIRE_ADMIN=OFF -DVINYL_DEPS_DIR=`"$($Deps -replace '\\','/')`" && cmake --build $Build"
     cmd /c $cmd
     if ($LASTEXITCODE -ne 0) {
         Write-Host "сборка упала"
@@ -87,14 +87,52 @@ foreach ($file in @($singbox, $wintun)) {
     Copy-Item $file (Join-Path $out "core")
 }
 
+# --- наборы правил ---
+# Кладем рядом с программой. Ядро читает их на старте, и без локальной копии оно
+# отказывается запускаться, если не смогло скачать наборы: человек остается без VPN.
+$geoOut = Join-Path $out "geo"
+New-Item -ItemType Directory -Force -Path $geoOut | Out-Null
+$geoCache = Join-Path $Deps "geo"
+New-Item -ItemType Directory -Force -Path $geoCache | Out-Null
+
+$geoBase = "https://raw.githubusercontent.com/SagerNet"
+$geoFiles = @(
+    @{ name = "geosite-category-ru.srs";      url = "$geoBase/sing-geosite/rule-set/geosite-category-ru.srs" },
+    @{ name = "geosite-category-bank-ru.srs"; url = "$geoBase/sing-geosite/rule-set/geosite-category-bank-ru.srs" },
+    @{ name = "geosite-category-gov-ru.srs";  url = "$geoBase/sing-geosite/rule-set/geosite-category-gov-ru.srs" },
+    @{ name = "geoip-ru.srs";                 url = "$geoBase/sing-geoip/rule-set/geoip-ru.srs" }
+)
+
+$geoReady = 0
+foreach ($item in $geoFiles) {
+    $cached = Join-Path $geoCache $item.name
+    if (-not (Test-Path $cached)) {
+        try {
+            Invoke-WebRequest -Uri $item.url -OutFile $cached -UseBasicParsing -TimeoutSec 40
+        } catch {
+            Write-Host "не скачался набор $($item.name): $_"
+        }
+    }
+    if (Test-Path $cached) {
+        Copy-Item $cached $geoOut -Force
+        $geoReady++
+    }
+}
+if ($geoReady -ne $geoFiles.Count) {
+    Write-Host ""
+    Write-Host "ВНИМАНИЕ: наборов в сборке $geoReady из $($geoFiles.Count)."
+    Write-Host "Без них маршруты по спискам просто не включатся, подключение при этом работает."
+}
+
 # короткая инструкция для того кто распакует
 $readme = @"
 Vinyl $version
 
 Как пользоваться:
 1. Распакуйте всю папку куда угодно, хоть на флешку.
-2. Запустите vinyl.exe. Windows спросит права администратора - они нужны,
-   без них не получится создать сетевой адаптер для VPN.
+2. Запустите vinyl.exe. Права администратора Windows спросит только при первом
+   подключении: без них не создать сетевой адаптер. Если прав нет совсем,
+   в настройках переключитесь на режим "Системный прокси".
 3. Скопируйте ссылку на подписку или ключ (vless://, trojan://, ss:// и другие)
    и нажмите "Вставить из буфера" на вкладке "Серверы".
 4. Нажмите на пластинку на главной, чтобы подключиться.
@@ -102,6 +140,7 @@ Vinyl $version
 Всё лежит в этой же папке:
   data\        настройки, список серверов и логи
   core\        ядро sing-box и драйвер сетевого адаптера
+  geo\         списки российских сайтов и подсетей
   uninstall.exe убирает Vinyl из списка программ и меню пуск
 
 Программа ничего не устанавливает в систему. Чтобы удалить полностью,
