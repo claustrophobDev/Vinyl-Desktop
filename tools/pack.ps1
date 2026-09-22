@@ -9,7 +9,12 @@ param(
     [string]$Build = "build-release",
     [string]$Deps = "E:\dev\deps",
     [switch]$NoBuild,   # не пересобирать, взять что уже лежит
-    [switch]$NoZip
+    [switch]$NoZip,
+    [switch]$NoSign,    # собрать без подписи
+    # Отпечаток сертификата в хранилище Windows. Ключ берём оттуда, а не из pfx:
+    # пароль от pfx иначе пришлось бы держать в скрипте, а оттуда он уезжает в историю
+    # команд, в список процессов и однажды в гит.
+    [string]$Thumbprint = "63576EB46A12746F343CF1DA37B2C08979F5274C"
 )
 
 $ErrorActionPreference = "Stop"
@@ -172,6 +177,46 @@ Developer claustrophobDev
 "@
 # UTF8 тут пишет метку в начале файла, иначе блокнот покажет кракозябры вместо русского
 Set-Content -Path (Join-Path $out "Как пользоваться.txt") -Value $readme -Encoding UTF8
+
+# --- подпись ---
+# Подписываем только своё: vinyl.exe и uninstall.exe. Ядро sing-box чужое, ставить на
+# него свою подпись — выдавать чужую работу за свою.
+#
+# Обязателен /tr: без метки времени подпись умирает вместе с сертификатом, и старые
+# сборки в один день становятся "испорченными". С меткой она живёт дальше.
+if (-not $NoSign) {
+    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1
+    $cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $Thumbprint }
+
+    if ($null -eq $signtool) {
+        Write-Host "ВНИМАНИЕ: не нашёл signtool.exe, сборка осталась без подписи"
+    } elseif ($null -eq $cert) {
+        Write-Host "ВНИМАНИЕ: сертификата $Thumbprint нет в хранилище, сборка осталась без подписи"
+        Write-Host "          импортировать: Import-PfxCertificate -FilePath <pfx> -CertStoreLocation Cert:\CurrentUser\My"
+    } else {
+        $left = ($cert.NotAfter - (Get-Date)).Days
+        if ($left -lt 45) { Write-Host "ВНИМАНИЕ: сертификат истекает через $left дн. ($($cert.NotAfter.ToString('dd.MM.yyyy')))" }
+
+        $targets = @((Join-Path $out "vinyl.exe"), (Join-Path $out "uninstall.exe"))
+        & $signtool.FullName sign /fd SHA256 /sha1 $Thumbprint `
+            /tr http://timestamp.digicert.com /td SHA256 /d "Vinyl" $targets | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "подпись не легла, код $LASTEXITCODE"
+            exit 1
+        }
+        # Проверяем ровно так, как это сделает windows у скачавшего.
+        & $signtool.FullName verify /pa $targets | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "подпись легла, но не проверяется — дальше так нельзя"
+            exit 1
+        }
+        Write-Host "подписано: $($cert.Subject), до $($cert.NotAfter.ToString('dd.MM.yyyy'))"
+        if ($cert.Subject -eq $cert.Issuer) {
+            Write-Host "  сертификат самоподписанный: на чужом компьютере windows такой подписи не верит"
+        }
+    }
+}
 
 # --- архив ---
 if (-not $NoZip) {
