@@ -192,8 +192,11 @@ float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float w
     const D2D1_RECT_F box = D2D1::RectF(list.left, y, list.left + width, y + height);
     w::card(c.ui, box);
 
+    // Ширину кнопки берём по её надписи, поле занимает остальное. С числом в разметке
+    // надпись либо резалась многоточием, либо болталась в пустой таблетке.
+    const float addWidth = w::buttonWidth(p, L"Добавить", glyph::add, p.dp(48.f));
     const D2D1_RECT_F input = D2D1::RectF(box.left + p.dp(20.f), box.top + p.dp(20.f),
-                                         box.right - p.dp(146.f), box.top + p.dp(68.f));
+                                         box.right - p.dp(30.f) - addWidth, box.top + p.dp(68.f));
     if (!c.editingDomain && c.editRect != nullptr) *c.editRect = input;
     w::field(c.ui, input, L"Домен, например kinopoisk.ru", c.editingDomain ? c.editValue : std::wstring(),
              ActDomainField, c.editingDomain ? &c.editState : nullptr);
@@ -242,15 +245,17 @@ float RoutesView::drawApps(ViewContext& c, D2D1_RECT_F list, float y, float widt
                  L"Выбрано: " + std::to_wstring(routing.apps.size()));
     y += p.dp(36.f);
 
-    const D2D1_RECT_F searchBox = D2D1::RectF(list.left, y, list.left + width - p.dp(244.f), y + p.dp(48.f));
+    // Справа кружок обновления и кнопка выбора файла, поле забирает остаток строки.
+    const float pickWidth = w::buttonWidth(p, L"Добавить с диска", glyph::folder, p.dp(48.f));
+    const float right = list.left + width;
+    const D2D1_RECT_F searchBox = D2D1::RectF(list.left, y, right - pickWidth - p.dp(60.f), y + p.dp(48.f));
     const bool editingSearch = c.editAction == ActAppSearch;
     w::field(c.ui, searchBox, L"Найти программу…", editingSearch ? c.editValue : c.appSearch,
              ActAppSearch, editingSearch ? &c.editState : nullptr);
     w::circleButton(c.ui, D2D1::Point2F(searchBox.right + p.dp(30.f), y + p.dp(24.f)), p.dp(21.f),
                     glyph::refresh, ActAppsRefresh, c.appsLoading ? theme::accentBright : theme::textSecond,
                     theme::surface);
-    w::secondaryButton(c.ui,
-                       D2D1::RectF(searchBox.right + p.dp(60.f), y, list.left + width, y + p.dp(48.f)),
+    w::secondaryButton(c.ui, D2D1::RectF(right - pickWidth, y, right, y + p.dp(48.f)),
                        L"Добавить с диска", glyph::folder, ActAppPick);
     y += p.dp(62.f);
 

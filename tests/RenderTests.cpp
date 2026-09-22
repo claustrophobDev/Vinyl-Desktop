@@ -207,6 +207,38 @@ int main() {
         }
         context.logSource = 0;
 
+        // Кнопки. Раньше ширины стояли числами в разметке, а скругление было
+        // постоянным: на низкой кнопке дуги съедали больше высоты, чем есть, и выходил
+        // кривой овал, а надпись то резалась многоточием, то болталась в пустоте.
+        {
+            struct Label { const wchar_t* text; const wchar_t* icon; float height; };
+            const Label labels[] = {
+                { L"Сохранить в файл", glyph::download, 42.f },
+                { L"Восстановить", glyph::upload, 42.f },
+                { L"Копировать", glyph::copy, 40.f },
+                { L"Обновить", glyph::refresh, 40.f },
+                { L"Файлы", glyph::folder, 40.f },
+                { L"Добавить", glyph::add, 48.f },
+                { L"Добавить с диска", glyph::folder, 48.f },
+                { L"Вставить из буфера", glyph::paste, 52.f },
+                { L"Ввести вручную", glyph::add, 52.f },
+                { L"Добавить сервер", glyph::check, 50.f },
+                { L"Проверить соединение", glyph::globe, 42.f },
+                { L"Без прав", glyph::shield, 44.f },
+                { L"Разработчик · claustrophobDev", nullptr, 44.f },
+            };
+            for (const Label& label : labels) {
+                const float height = p.dp(label.height);
+                const float width = w::buttonWidth(p, label.text, label.icon, height);
+                // надпись целиком, иконка и поля по краям — всё внутри
+                const float text = p.measure(label.text, Font::LabelLarge, 100000.f).width;
+                const float icon = label.icon != nullptr ? p.dp(30.f) : 0.f;
+                check(width >= text + icon + p.dp(24.f), "кнопка шире своей надписи");
+                // таблетка, а не овал: две дуги по краям не шире самой кнопки
+                check(width >= height, "кнопка не уже своей высоты");
+            }
+        }
+
         ui.hot = ActAutoConnect;
         check(ui.animate(1.f / 60.f, true), "hover requests animation frames");
         check(ui.hoverAmount(ActAutoConnect) > 0.f && ui.hoverAmount(ActAutoConnect) < 1.f,

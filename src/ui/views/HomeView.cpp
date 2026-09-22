@@ -101,7 +101,10 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
             std::wstring label = L"Проверить соединение";
             if (c.checkingWhere) label = L"Проверяем…";
             else if (!c.whereAmI.empty()) label = L"Выход: " + c.whereAmI;
-            const float maxWidth = std::min(p.dp(320.f), strip.right - strip.left);
+            // Надпись тут меняется от "Проверить соединение" до "Выход: Нидерланды",
+            // поэтому ширину считаем по ней, а не держим числом.
+            const float want = w::buttonWidth(p, label, glyph::globe, strip.bottom - strip.top);
+            const float maxWidth = std::min(want, strip.right - strip.left);
             const float middle = (strip.left + strip.right) * .5f;
             w::secondaryButton(c.ui, D2D1::RectF(middle - maxWidth * .5f, strip.top,
                                                  middle + maxWidth * .5f, strip.bottom),
@@ -135,7 +138,8 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
                theme::accent, Align::Right, VAlign::Middle);
     } else if (error && !c.vpnError.empty()) {
         // Отказ в правах — не тупик: рядом кнопка, которая включает режим без них.
-        const float textRight = c.proxyHint ? server.right - p.dp(250.f) : server.right - p.dp(24.f);
+        const float proxyButton = w::buttonWidth(p, L"Без прав", glyph::shield, p.dp(44.f));
+        const float textRight = c.proxyHint ? server.right - p.dp(40.f) - proxyButton : server.right - p.dp(24.f);
         if (c.proxyHint) w::card(c.ui, server);
         else w::cardButton(c.ui, server, ActServerCard);
         p.text(L"Не удалось подключиться", Font::TitleMedium,
@@ -144,7 +148,7 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
                D2D1::RectF(server.left + p.dp(24.f), server.top + p.dp(44.f), textRight, server.bottom - p.dp(12.f)), theme::textSecond);
         if (c.proxyHint) {
             const float cy = (server.top + server.bottom) * .5f;
-            w::primaryButton(c.ui, D2D1::RectF(server.right - p.dp(234.f), cy - p.dp(22.f),
+            w::primaryButton(c.ui, D2D1::RectF(server.right - p.dp(24.f) - proxyButton, cy - p.dp(22.f),
                                                server.right - p.dp(24.f), cy + p.dp(22.f)),
                              L"Без прав", glyph::shield, ActUseProxyMode);
         }

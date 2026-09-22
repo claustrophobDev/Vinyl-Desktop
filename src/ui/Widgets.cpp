@@ -165,30 +165,58 @@ bool circleButton(Ui& ui, D2D1_POINT_2F center, float radius, const wchar_t* ico
 
 namespace {
 
+// Ширина иконки в кнопке и зазор до текста. Одни и те же числа нужны и при рисовании,
+// и при подсчёте ширины, поэтому лежат здесь.
+const float kIconBox = 20.f;
+const float kIconGap = 10.f;
+
+// Отступ от края до содержимого. У кнопки-таблетки края скруглены на половину высоты,
+// и прижимать текст к ним нельзя — он полезет на дугу.
+float sidePad(Painter& p, float height) {
+    return (std::max)(p.dp(14.f), height * .36f);
+}
+
 void buttonContent(Painter& p, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon,
                    const D2D1_COLOR_F& color) {
+    const float pad = sidePad(p, r.bottom - r.top);
     if (icon == nullptr) {
-        p.text(text, Font::LabelLarge, r, color, Align::Center, VAlign::Middle);
+        p.text(text, Font::LabelLarge, inset(r, pad, 0.f), color, Align::Center, VAlign::Middle);
         return;
     }
     // иконка и текст вместе по центру
-    float iconWidth = p.dp(20.f);
-    float gap = p.dp(10.f);
-    float available = std::max(0.f, r.right - r.left - iconWidth - gap - p.dp(24.f));
-    float textWidth = std::min(available, p.measure(text, Font::LabelLarge, available).width);
-    float total = textWidth + iconWidth + gap;
-    float left = (r.left + r.right) / 2.f - total / 2.f;
+    const float iconWidth = p.dp(kIconBox);
+    const float gap = p.dp(kIconGap);
+    const float available = (std::max)(0.f, r.right - r.left - iconWidth - gap - pad * 2.f);
+    const float textWidth = (std::min)(available, p.measure(text, Font::LabelLarge, available).width);
+    const float total = textWidth + iconWidth + gap;
+    const float left = (r.left + r.right) / 2.f - total / 2.f;
 
     p.text(icon, Font::Icon, D2D1::RectF(left, r.top, left + iconWidth, r.bottom), color, Align::Center, VAlign::Middle);
+    // правый край ровно по замеренному тексту: иначе длинная строка обрежется не там,
+    // где мы её посчитали, и многоточие уедет за кнопку
     p.text(text, Font::LabelLarge,
-           D2D1::RectF(left + iconWidth + gap, r.top, r.right, r.bottom), color, Align::Left, VAlign::Middle);
+           D2D1::RectF(left + iconWidth + gap, r.top, left + total + 1.f, r.bottom),
+           color, Align::Left, VAlign::Middle);
+}
+
+// Скругление кнопки. Постоянный радиус тут не годится: он был подобран под высокие
+// кнопки, и на низких дуги по углам съедали больше, чем есть высоты, — выходил кривой
+// овал вместо таблетки. Узкую кнопку вдобавок нельзя скруглять шире её самой.
+float pillRadius(D2D1_RECT_F r) {
+    return (std::min)((r.bottom - r.top) * .5f, (r.right - r.left) * .5f);
 }
 
 } // namespace
 
+float buttonWidth(Painter& p, const std::wstring& text, const wchar_t* icon, float height) {
+    float content = p.measure(text, Font::LabelLarge, 100000.f).width;
+    if (icon != nullptr) content += p.dp(kIconBox) + p.dp(kIconGap);
+    return content + sidePad(p, height) * 2.f;
+}
+
 void primaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon, int id, bool enabled) {
     Painter& p = *ui.p;
-    const float radius = (r.bottom - r.top) * .5f;
+    const float radius = pillRadius(r);
     const float hover = ui.hoverAmount(id);
     const bool down = ui.isPressed(id);
     const auto box = down ? inset(r, p.dp(1.f), p.dp(1.f)) : r;
@@ -207,7 +235,7 @@ void primaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_
 
 void secondaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon, int id) {
     Painter& p = *ui.p;
-    const float radius = p.dp(kButtonRadius);
+    const float radius = pillRadius(r);
     const bool hot = ui.isHot(id);
     const bool down = ui.isPressed(id);
     D2D1_RECT_F box = down ? inset(r, p.dp(1.f), p.dp(1.f)) : r;

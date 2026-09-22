@@ -53,9 +53,10 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
                     L"Серверы", subtitle);
     const float buttonR = p.dp(21.f);
     const float cy = area.top + p.dp(26.f);
-    w::primaryButton(c.ui, D2D1::RectF(area.right - p.dp(136.f), cy - buttonR, area.right, cy + buttonR),
+    const float addWidth = w::buttonWidth(p, L"Добавить", glyph::add, buttonR * 2.f);
+    w::primaryButton(c.ui, D2D1::RectF(area.right - addWidth, cy - buttonR, area.right, cy + buttonR),
                      L"Добавить", glyph::add, ActAddOpen);
-    float bx = area.right - p.dp(169.f);
+    float bx = area.right - addWidth - p.dp(33.f);
     w::circleButton(c.ui, D2D1::Point2F(bx, cy), buttonR, glyph::paste, ActPaste,
                     theme::textSecond, theme::surface);
     if (!state.subscriptions.empty()) {
@@ -338,12 +339,17 @@ void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
     if (c.editingAdd) {
         const auto field = D2D1::RectF(left, controls, panel.right - pad, controls + p.dp(48.f));
         w::field(c.ui, field, L"Ссылка на подписку или ключ vless://, trojan://, ss://…", c.editValue, ActAddField, &c.editState);
-        w::primaryButton(c.ui, D2D1::RectF(left, field.bottom + p.dp(14.f), left + p.dp(190.f), field.bottom + p.dp(64.f)),
+        const float submit = w::buttonWidth(p, L"Добавить сервер", glyph::check, p.dp(50.f));
+        w::primaryButton(c.ui, D2D1::RectF(left, field.bottom + p.dp(14.f), left + submit, field.bottom + p.dp(64.f)),
                          L"Добавить сервер", glyph::check, ActAddSubmit);
     } else {
-        w::primaryButton(c.ui, D2D1::RectF(left, controls, left + p.dp(232.f), controls + p.dp(52.f)),
+        const float tall = p.dp(52.f);
+        const float paste = w::buttonWidth(p, L"Вставить из буфера", glyph::paste, tall);
+        const float manual = w::buttonWidth(p, L"Ввести вручную", glyph::add, tall);
+        w::primaryButton(c.ui, D2D1::RectF(left, controls, left + paste, controls + tall),
                          L"Вставить из буфера", glyph::paste, ActPaste);
-        w::secondaryButton(c.ui, D2D1::RectF(left + p.dp(244.f), controls, left + p.dp(428.f), controls + p.dp(52.f)),
+        w::secondaryButton(c.ui, D2D1::RectF(left + paste + p.dp(12.f), controls,
+                                             left + paste + p.dp(12.f) + manual, controls + tall),
                            L"Ввести вручную", glyph::add, ActAddField);
         p.text(L"VLESS  /  VMESS  /  TROJAN  /  SHADOWSOCKS  /  И ДРУГИЕ", Font::LabelSmall,
                D2D1::RectF(left, controls + p.dp(74.f), panel.right - pad, controls + p.dp(95.f)), theme::textMuted);

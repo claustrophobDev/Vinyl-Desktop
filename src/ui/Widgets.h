@@ -78,8 +78,6 @@ namespace w {
 // размеры как в мобильной верстке
 const float kCardRadius = 20.f;
 const float kRowRadius = 15.f;
-const float kButtonRadius = 26.f;
-const float kButtonHeight = 54.f;
 const float kFieldHeight = 48.f;
 const float kAvatar = 44.f;
 
@@ -100,6 +98,9 @@ void sectionLabel(Ui& ui, D2D1_RECT_F r, const std::wstring& text);
 
 bool circleButton(Ui& ui, D2D1_POINT_2F center, float radius, const wchar_t* icon, int id,
                   const D2D1_COLOR_F& tint, const D2D1_COLOR_F& background);
+// Ширина кнопки под её содержимое. Раньше ширины стояли числами в разметке, и при
+// длинном слове текст резался многоточием, а при коротком болтался в пустой таблетке.
+float buttonWidth(Painter& p, const std::wstring& text, const wchar_t* icon, float height);
 void primaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon, int id, bool enabled = true);
 void secondaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon, int id);
 
