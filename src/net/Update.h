@@ -13,7 +13,8 @@ struct Info {
     std::string url;        // куда отправить человека скачивать
 };
 
-Info check(const std::atomic<bool>* cancel = nullptr);
+// currentVersion передает вызывающий: слой сети не обязан знать, кто мы такие
+Info check(const std::string& currentVersion, const std::atomic<bool>* cancel = nullptr);
 
 // сравнение по числам, а не по строкам: 2.10.0 новее чем 2.9.3
 bool isNewer(const std::string& candidate, const std::string& current);

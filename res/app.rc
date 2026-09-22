@@ -4,8 +4,8 @@
 1 ICON "vinyl.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,8,0,0
-PRODUCTVERSION 1,8,0,0
+FILEVERSION 1,9,0,0
+PRODUCTVERSION 1,9,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "claustrophobDev"
             VALUE "FileDescription",  "Vinyl VPN"
-            VALUE "FileVersion",      "1.8.0.0"
+            VALUE "FileVersion",      "1.9.0.0"
             VALUE "InternalName",     "vinyl"
             VALUE "OriginalFilename", "vinyl.exe"
             VALUE "ProductName",      "Vinyl"
-            VALUE "ProductVersion",   "1.8.0.0"
+            VALUE "ProductVersion",   "1.9.0.0"
         END
     END
     BLOCK "VarFileInfo"

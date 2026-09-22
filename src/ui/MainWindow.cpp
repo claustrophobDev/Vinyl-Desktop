@@ -1268,7 +1268,58 @@ void MainWindow::onClick(int id) {
     case ActServerSearch: openEditor(EditTarget::ServerSearch, ActServerSearch, serverSearch_.c_str()); break;
     case ActAppsRefresh: refreshApps(); break;
     case ActAppPick: pickApp(); break;
+    case ActExportState: exportState(); break;
+    case ActImportState: importState(); break;
     default: break;
+    }
+}
+
+// Файл настроек нужен для переноса на другую машину и просто как страховка:
+// серверы и подписки живут только рядом с программой, и переустановка их уносит.
+void MainWindow::exportState() {
+    SYSTEMTIME now = {};
+    GetLocalTime(&now);
+    wchar_t name[64] = {};
+    swprintf_s(name, L"vinyl-%04d-%02d-%02d.json", now.wYear, now.wMonth, now.wDay);
+
+    wchar_t file[MAX_PATH] = {};
+    wcscpy_s(file, name);
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = hwnd_;
+    dialog.lpstrFilter = L"Настройки Vinyl\0*.json\0Все файлы\0*.*\0";
+    dialog.lpstrFile = file;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrTitle = L"Куда сохранить настройки";
+    dialog.lpstrDefExt = L"json";
+    dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (!GetSaveFileNameW(&dialog)) return;
+
+    model_.exportTo(file);
+}
+
+void MainWindow::importState() {
+    wchar_t file[MAX_PATH] = {};
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = hwnd_;
+    dialog.lpstrFilter = L"Настройки Vinyl\0*.json\0Все файлы\0*.*\0";
+    dialog.lpstrFile = file;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrTitle = L"Откуда восстановить настройки";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&dialog)) return;
+
+    // Восстановление затирает текущий список серверов, поэтому спрашиваем.
+    const int answer = MessageBoxW(hwnd_,
+        L"Текущие серверы, подписки и правила будут заменены тем, что в файле.\n\nПродолжить?",
+        L"Восстановление настроек", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
+    if (answer != IDYES) return;
+
+    if (model_.importFrom(file)) {
+        refreshCache();
+        serversView_.invalidate();
+        InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 

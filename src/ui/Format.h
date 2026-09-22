@@ -13,6 +13,4 @@ std::wstring date(long long timestampMs);       // 3 мар 2026
 std::wstring serversWord(size_t count);         // сервер / сервера / серверов
 std::wstring appsWord(size_t count);
 
-long long nowMs();
-
 } // namespace fmt

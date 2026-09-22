@@ -38,6 +38,7 @@ add_library(vinyl_core STATIC
     src/net/Update.cpp
     src/net/Whoami.cpp
     src/vpn/Stats.cpp
+    src/core/Clock.cpp
     src/core/Text.cpp
     src/core/Flags.cpp
     src/core/ProxyUri.cpp
@@ -110,6 +111,10 @@ target_link_libraries(vinyl_uninstall PRIVATE vinyl_core)
 # проверялка конфигов, рядом с релизом не нужна
 add_executable(vinyl_check tests/CheckConfig.cpp)
 target_link_libraries(vinyl_check PRIVATE vinyl_core)
+
+# сторож слоев: следит, чтобы логика не начала тянуть заголовки интерфейса
+add_test(NAME layers COMMAND powershell -ExecutionPolicy Bypass -File
+         "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-layers.ps1")
 
 # тесты на логику: ctest или просто запустить exe
 enable_testing()

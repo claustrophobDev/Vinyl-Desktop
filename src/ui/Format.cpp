@@ -1,5 +1,7 @@
 #include "ui/Format.h"
 
+#include "core/Clock.h"
+
 #include <windows.h>
 
 #include <cstdio>
@@ -24,16 +26,6 @@ std::wstring twoDigits(double value, const wchar_t* unit, int digits) {
 }
 
 } // namespace
-
-long long nowMs() {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER value;
-    value.LowPart = ft.dwLowDateTime;
-    value.HighPart = ft.dwHighDateTime;
-    // из 1601 года в 1970, и из сотен наносекунд в миллисекунды
-    return (long long)((value.QuadPart - 116444736000000000ull) / 10000ull);
-}
 
 std::wstring speed(long long bytesPerSecond) {
     if (bytesPerSecond >= 1048576) return twoDigits(bytesPerSecond / 1048576.0, L"МБ/с", 1);
@@ -61,7 +53,7 @@ std::wstring duration(long long seconds) {
 
 std::wstring ago(long long timestampMs) {
     if (timestampMs <= 0) return L"не обновлялась";
-    long long minutes = (nowMs() - timestampMs) / 60000;
+    long long minutes = (clk::nowMs() - timestampMs) / 60000;
     if (minutes < 1) return L"только что";
     if (minutes < 60) return std::to_wstring(minutes) + L" мин назад";
     if (minutes < 24 * 60) return std::to_wstring(minutes / 60) + L" ч назад";

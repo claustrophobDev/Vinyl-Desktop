@@ -196,6 +196,41 @@ AppState fromJson(const std::string& text) {
     return state;
 }
 
+bool parse(const std::string& text, AppState& out) {
+    Json root;
+    try {
+        root = Json::parse(text);
+    } catch (const std::exception&) {
+        return false;
+    }
+    if (!root.is_object()) return false;
+
+    // Чужой json бывает и валидным. Наш узнаем по тому, что в нем есть хоть что-то
+    // из знакомых разделов, иначе человек молча затрет свои настройки пустотой.
+    const bool ours = root.contains("servers") || root.contains("subscriptions") ||
+                      root.contains("routing") || root.contains("settings");
+    if (!ours) return false;
+
+    out = fromJson(text);
+    return true;
+}
+
+bool saveTo(const AppState& state, const std::wstring& path) {
+    std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << toJson(state);
+    out.close();
+    return (bool)out;
+}
+
+bool loadFrom(const std::wstring& path, AppState& out) {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in) return false;
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return parse(buffer.str(), out);
+}
+
 AppState load() {
     std::ifstream in(paths::stateFile().c_str(), std::ios::binary);
     if (!in) return AppState();

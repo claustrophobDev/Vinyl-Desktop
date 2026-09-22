@@ -10,6 +10,7 @@ public:
 private:
     float drawConnection(ViewContext& c, D2D1_RECT_F list, float y, float width);
     float drawDns(ViewContext& c, D2D1_RECT_F list, float y, float width);
+    float drawBackup(ViewContext& c, D2D1_RECT_F list, float y, float width);
     float drawLog(ViewContext& c, D2D1_RECT_F list, float y, float width);
     float drawFooter(ViewContext& c, D2D1_RECT_F list, float y, float width);
 };

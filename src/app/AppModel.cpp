@@ -7,7 +7,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "app/Install.h"
 #include "app/Log.h"
+#include "core/Clock.h"
 #include "core/Errors.h"
 #include "core/LinkParser.h"
 #include "core/SingBoxConfig.h"
@@ -18,7 +20,6 @@
 #include "net/Ping.h"
 #include "net/Update.h"
 #include "net/Whoami.h"
-#include "ui/Format.h"
 
 namespace {
 
@@ -335,6 +336,36 @@ int AppModel::mergeServers(const std::vector<Server>& servers, const std::string
     return added;
 }
 
+bool AppModel::exportTo(const std::wstring& path) {
+    AppState snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snapshot = state_;
+    }
+    const bool ok = Storage::saveTo(snapshot, path);
+    say(ok ? "Настройки сохранены в файл" : "Не удалось записать файл");
+    return ok;
+}
+
+bool AppModel::importFrom(const std::wstring& path) {
+    AppState loaded;
+    if (!Storage::loadFrom(path, loaded)) {
+        say("Это не похоже на файл настроек Vinyl");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_ = std::move(loaded);
+        pruneServersLocked();
+        saveLocked();
+    }
+    // серверы и правила сменились целиком, старый туннель к ним отношения не имеет
+    setNeedReconnect(true);
+    say("Настройки восстановлены");
+    changed();
+    return true;
+}
+
 void AppModel::addFromText(const std::string& text) {
     std::string body = ::text::trim(text);
     if (body.empty()) {
@@ -446,7 +477,7 @@ void AppModel::refresh(const std::string& subId, bool quiet) {
                     });
                     mergeServers(servers, subId);
                     pruneServersLocked();
-                    sub->updatedAt = fmt::nowMs();
+                    sub->updatedAt = clk::nowMs();
                     if (!title.empty()) sub->name = title;
                     sub->uploadBytes = info["upload"];
                     sub->downloadBytes = info["download"];
@@ -493,7 +524,7 @@ void AppModel::refreshStale() {
     // Раз в несколько часов панель успевает поменять список серверов, а человек об этом
     // не знает: у него просто перестает подключаться. Обновляем сами, молча.
     const long long maxAge = 6 * 60 * 60 * 1000ll;
-    const long long now = fmt::nowMs();
+    const long long now = clk::nowMs();
 
     std::vector<std::string> ids;
     {
@@ -633,7 +664,7 @@ bool AppModel::checkingWhere() const {
 
 void AppModel::checkUpdate() {
     post([this] {
-        update::Info info = update::check(&stopping_);
+        update::Info info = update::check(install::kVersion, &stopping_);
         if (!info.found) return;
         {
             std::lock_guard<std::mutex> lock(mutex_);

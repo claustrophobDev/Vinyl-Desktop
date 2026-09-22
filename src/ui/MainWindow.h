@@ -65,6 +65,9 @@ private:
     // кого держит группа автовыбора: спрашиваем у ядра и переводим id в имя
     void refreshActiveServer();
     void pickApp();
+    // перенос настроек файлом: диалоги винды, сама работа в модели
+    void exportState();
+    void importState();
     // продвигает анимации на прошедшее время, true если нужен следующий кадр
     bool animate();
     void updateTimer();

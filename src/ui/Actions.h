@@ -42,6 +42,8 @@ enum Action {
     ActCheckIp,              // спросить у сети, с какого адреса нас видно
     ActLogSourceBase = 90,   // +0..1 чей журнал показываем: ядра или свой
     ActSiteModeBase = 92,    // +0..1 список сайтов: мимо VPN или только через VPN
+    ActExportState = 94,     // сохранить настройки в файл
+    ActImportState,          // и восстановить из файла
 
     ActServerBase = 0x1000000,
     ActServerDelete = 0x2000000,

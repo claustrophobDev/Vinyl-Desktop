@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <thread>
@@ -252,6 +253,62 @@ void testAutoPick() {
     check(Storage::save(AppState{}), "reset state after auto pick");
 }
 
+// Перенос настроек файлом: человек уносит серверы на другую машину, а заодно
+// это единственная страховка от переустановки.
+void testBackup() {
+    paths::ensureDataDir();
+    check(Storage::save(AppState{}), "reset state before backup");
+    const std::wstring file = paths::dataDir() + L"\\backup-test.json";
+    const std::wstring broken = paths::dataDir() + L"\\backup-broken.json";
+    DeleteFileW(file.c_str());
+    DeleteFileW(broken.c_str());
+
+    std::string savedId;
+    {
+        AppModel model;
+        model.load();
+        model.addFromText("trojan://password@127.0.0.1:443#Backup");
+        model.setSiteMode(SiteMode::Only);
+        check(model.addDomain("rutracker.org"), "domain added before export");
+        const auto state = model.state();
+        check(state.servers.size() == 1, "server imported before export");
+        if (!state.servers.empty()) savedId = state.servers.front().id;
+        model.toggleFavorite(savedId);
+
+        check(model.exportTo(file), "settings exported to file");
+        model.stop();
+    }
+
+    // всё стерли, как после переустановки
+    check(Storage::save(AppState{}), "state wiped");
+    {
+        AppModel model;
+        model.load();
+        check(model.state().servers.empty(), "wiped state has no servers");
+
+        // посторонний json не должен молча затирать настройки
+        {
+            std::ofstream out(broken.c_str(), std::ios::binary | std::ios::trunc);
+            out << R"({"hello":"world"})";
+        }
+        check(!model.importFrom(broken), "foreign json rejected");
+        check(!model.importFrom(paths::dataDir() + L"\\нет-такого.json"), "missing file rejected");
+
+        check(model.importFrom(file), "settings restored from file");
+        const auto state = model.state();
+        check(state.servers.size() == 1, "server restored");
+        check(state.routing.siteMode == SiteMode::Only, "site mode restored");
+        check(state.routing.directDomains.size() == 1, "domain restored");
+        check(state.favorites.count(savedId) == 1, "favorite restored");
+        check(model.needReconnect(), "restore asks for reconnect");
+        model.stop();
+        check(Storage::load().servers.size() == 1, "restored state persisted");
+    }
+    DeleteFileW(file.c_str());
+    DeleteFileW(broken.c_str());
+    check(Storage::save(AppState{}), "reset state after backup");
+}
+
 void testIdleShutdown() {
     // Создание и немедленное закрытие состязаются с переходом saveWorker в ожидание.
     // CTest ограничивает весь тест по времени и обнаружит потерянное пробуждение.
@@ -373,6 +430,7 @@ int main() {
     testStaleRefresh();
     testFreePort();
     testAutoPick();
+    testBackup();
     testIdleShutdown();
     WSACleanup();
     std::printf("%d checks, %d failed\n", checks, failed);

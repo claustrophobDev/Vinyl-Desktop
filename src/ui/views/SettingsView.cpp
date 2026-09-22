@@ -37,6 +37,7 @@ float SettingsView::draw(ViewContext& c, D2D1_RECT_F area) {
     float y = list.top + p.dp(8.f);
     y = drawConnection(c, list, y, width);
     y = drawDns(c, list, y, width);
+    y = drawBackup(c, list, y, width);
     y = drawLog(c, list, y, width);
     y = drawFooter(c, list, y, width);
 
@@ -130,6 +131,34 @@ float SettingsView::drawDns(ViewContext& c, D2D1_RECT_F list, float y, float wid
     p.text(L"Шифрование DNS-over-HTTPS через VPN", Font::BodyMedium,
            D2D1::RectF(card.left + p.dp(50.f), card.top + p.dp(81.f), card.right - p.dp(18.f), card.top + p.dp(106.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
+    return card.bottom + p.dp(32.f);
+}
+
+float SettingsView::drawBackup(ViewContext& c, D2D1_RECT_F list, float y, float width) {
+    Painter& p = c.p;
+    const float left = sectionIntro(c, list, y, width, L"Настройки",
+                                    L"Серверы и правила", L"одним файлом.");
+    const D2D1_RECT_F card = D2D1::RectF(left, y, list.left + width, y + p.dp(112.f));
+    w::card(c.ui, card);
+
+    p.text(glyph::folder, Font::Icon,
+           D2D1::RectF(card.left + p.dp(20.f), card.top + p.dp(20.f), card.left + p.dp(44.f), card.top + p.dp(46.f)),
+           theme::accentBright, Align::Center, VAlign::Middle);
+    p.text(L"Перенос на другой компьютер", Font::TitleMedium,
+           D2D1::RectF(card.left + p.dp(54.f), card.top + p.dp(18.f), card.right - p.dp(18.f), card.top + p.dp(42.f)),
+           theme::text, Align::Left, VAlign::Middle);
+    p.text(L"Серверы, подписки, маршруты и настройки уедут в один файл",
+           Font::BodyMedium,
+           D2D1::RectF(card.left + p.dp(54.f), card.top + p.dp(42.f), card.right - p.dp(18.f), card.top + p.dp(64.f)),
+           theme::textMuted, Align::Left, VAlign::Middle);
+
+    const float by = card.bottom - p.dp(56.f);
+    const float buttonWidth = std::min(p.dp(216.f), (card.right - card.left - p.dp(48.f)) / 2.f);
+    w::secondaryButton(c.ui, D2D1::RectF(card.left + p.dp(18.f), by, card.left + p.dp(18.f) + buttonWidth, by + p.dp(40.f)),
+                       L"Сохранить в файл", glyph::download, ActExportState);
+    w::secondaryButton(c.ui, D2D1::RectF(card.left + p.dp(30.f) + buttonWidth, by,
+                                         card.left + p.dp(30.f) + buttonWidth * 2.f, by + p.dp(40.f)),
+                       L"Восстановить", glyph::upload, ActImportState);
     return card.bottom + p.dp(32.f);
 }
 

@@ -2,7 +2,6 @@
 
 #include <vector>
 
-#include "app/Install.h"
 #include "app/Log.h"
 #include "core/Json.h"
 #include "core/Text.h"
@@ -45,7 +44,7 @@ bool isNewer(const std::string& candidate, const std::string& current) {
     return false;
 }
 
-Info check(const std::atomic<bool>* cancel) {
+Info check(const std::string& currentVersion, const std::atomic<bool>* cancel) {
     Info info;
     http::Response response = http::get(kLatestUrl, cancel, 10000);
     if (!response.ok) {
@@ -62,7 +61,7 @@ Info check(const std::atomic<bool>* cancel) {
         auto tag = root.find("tag_name");
         if (tag == root.end() || !tag->is_string()) return info;
         const std::string version = tag->get<std::string>();
-        if (!isNewer(version, install::kVersion)) return info;
+        if (!isNewer(version, currentVersion)) return info;
 
         auto page = root.find("html_url");
         info.url = (page != root.end() && page->is_string()) ? page->get<std::string>() : std::string();

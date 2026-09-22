@@ -44,6 +44,10 @@ public:
     std::vector<Server> pickGroup(size_t limit) const;
     bool findServer(const std::string& id, Server& out) const;
 
+    // перенос настроек файлом
+    bool exportTo(const std::wstring& path);
+    bool importFrom(const std::wstring& path);
+
     // серверы
     void addFromText(const std::string& text);
     void deleteServer(const std::string& id);
