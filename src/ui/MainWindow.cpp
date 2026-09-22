@@ -8,6 +8,7 @@
 #include "app/Install.h"
 #include "core/LinkParser.h"
 #include "core/Text.h"
+#include "ui/Clipboard.h"
 #include "ui/Format.h"
 
 #include <windowsx.h>
@@ -180,7 +181,7 @@ ViewContext MainWindow::makeContext() {
         cachedAutostart_,
         editTarget_ == EditTarget::Add,
         editTarget_ == EditTarget::Domain,
-        editAction_, editValue_, editState_,
+        editAction_, input_.value(), input_.state(),
         scroll(), angle_, glow_, discHover_, appsLoading_, pointerX_, pointerY_
     };
 }
@@ -334,13 +335,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         if (w != kTickTimer) return 0;
         const ULONGLONG now = GetTickCount64();
         bool needRedraw = false;
-        if (editTarget_ != EditTarget::None) {
-            const bool on = ((now - caretSince_) / 530) % 2 == 0;
-            if (on != editState_.caretOn) {
-                editState_.caretOn = on;
-                needRedraw = true;
-            }
-        }
+        if (input_.blink(now)) needRedraw = true;
         if ((tab_ == Tab::Home || tab_ == Tab::Connections) && vpn_ == VpnState::Running &&
             now - lastStatsFrame_ >= 1000) {
             lastStatsFrame_ = now;
@@ -485,11 +480,9 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         SetCapture(hwnd_);
         if (editTarget_ != EditTarget::None && id == editAction_) {
             // ткнули в то же поле - ставим каретку туда, куда попали
-            editState_.caret = w::caretAt(painter_, editRect_, editValue_, editState_.scrollX,
-                                          (float)GET_X_LPARAM(l));
-            editState_.selFrom = editState_.selTo = editState_.caret;
-            caretSince_ = GetTickCount64();
-            editState_.caretOn = true;
+            input_.placeCaret(w::caretAt(painter_, editRect_, input_.value(), input_.state().scrollX,
+                                         (float)GET_X_LPARAM(l)));
+            input_.wake(GetTickCount64());
         } else if (editTarget_ != EditTarget::None && id != ActAddField && id != ActDomainField &&
                    id != ActAppSearch && id != ActServerSearch && id != ActDomainAdd && id != ActAddSubmit) {
             closeEditor(false);
@@ -517,16 +510,31 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         if (editTarget_ == EditTarget::None) return 0;
         // управляющие символы обрабатываются в WM_KEYDOWN
         if (w >= 32 && w != 127) {
-            insertText(std::wstring(1, (wchar_t)w));
-            caretSince_ = GetTickCount64();
-            editState_.caretOn = true;
+            input_.insert(std::wstring(1, (wchar_t)w));
+            input_.wake(GetTickCount64());
+            syncSearch();
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
     }
 
     case WM_KEYDOWN:
-        if (handleEditKey(w)) { InvalidateRect(hwnd_, nullptr, FALSE); return 0; }
+        if (editTarget_ != EditTarget::None) {
+            const unsigned before = input_.revision();
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            switch (input_.key(w, ctrl, shift, hwnd_)) {
+            case TextInput::Key::Commit: closeEditor(true); return 0;
+            case TextInput::Key::Cancel: closeEditor(false); return 0;
+            case TextInput::Key::Handled:
+                // от стрелок список дергаться не должен, поэтому фильтр трогаем
+                // только когда текст правда изменился
+                if (input_.revision() != before) syncSearch();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            case TextInput::Key::Ignored: break;
+            }
+        }
         if (w == VK_SPACE && tab_ == Tab::Home) { toggleVpn(); return 0; }
         if (w == VK_F5 && tab_ == Tab::Servers) { model_.refreshAll(); return 0; }
         if (w == VK_F5 && tab_ == Tab::Routes) { refreshApps(); return 0; }
@@ -612,8 +620,8 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         model_.stop();
         stats_.stop();
         tunnel_.stop();
-        // ядро снимает системный прокси само, но если его прибили — подчистим
-        Tunnel::clearStaleSystemProxy();
+        // ядро снимает системный прокси само, но если его прибили — вернем как было
+        sysproxy::restore();
         KillTimer(hwnd_, kTickTimer);
         KillTimer(hwnd_, kSubTimer);
         removeTray();
@@ -769,15 +777,15 @@ void MainWindow::render() {
         if (zone != ui_.zones.end()) {
             editRect_ = zone->rect;
             const float room = (editRect_.right - painter_.dp(10.f)) - (editRect_.left + painter_.dp(14.f));
-            const float caretX = painter_.measure(editValue_.substr(0, editState_.caret),
+            const float caretX = painter_.measure(input_.value().substr(0, input_.state().caret),
                                                   Font::BodyLarge, 100000.f).width;
-            const float total = painter_.measure(editValue_, Font::BodyLarge, 100000.f).width;
-            float shift = editState_.scrollX;
+            const float total = painter_.measure(input_.value(), Font::BodyLarge, 100000.f).width;
+            float shift = input_.state().scrollX;
             if (caretX - shift > room - painter_.dp(6.f)) shift = caretX - room + painter_.dp(6.f);
             if (caretX - shift < 0.f) shift = caretX;
             shift = std::clamp(shift, 0.f, std::max(0.f, total - room + painter_.dp(6.f)));
-            if (shift != editState_.scrollX) {
-                editState_.scrollX = shift;
+            if (shift != input_.state().scrollX) {
+                input_.setScrollX(shift);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
         }
@@ -1359,21 +1367,7 @@ void MainWindow::pickApp() {
 }
 
 void MainWindow::pasteFromClipboard() {
-    if (!OpenClipboard(hwnd_)) {
-        say("Не получилось открыть буфер обмена");
-        return;
-    }
-    std::wstring value;
-    HANDLE data = GetClipboardData(CF_UNICODETEXT);
-    if (data != nullptr) {
-        const wchar_t* locked = (const wchar_t*)GlobalLock(data);
-        if (locked != nullptr) {
-            value = locked;
-            GlobalUnlock(data);
-        }
-    }
-    CloseClipboard();
-
+    const std::wstring value = clip::get(hwnd_);
     if (value.empty()) {
         say("В буфере обмена ничего нет");
         return;
@@ -1423,21 +1417,7 @@ void MainWindow::copyLog() {
         say("Журнал пустой");
         return;
     }
-    if (!OpenClipboard(hwnd_)) return;
-    size_t bytes = (all.size() + 1) * sizeof(wchar_t);
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    bool copied = false;
-    if (memory != nullptr) {
-        void* target = GlobalLock(memory);
-        if (target) {
-            memcpy(target, all.c_str(), bytes);
-            GlobalUnlock(memory);
-            if (EmptyClipboard()) copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
-        }
-        if (!copied) GlobalFree(memory);
-    }
-    CloseClipboard();
-    say(copied ? "Журнал скопирован" : "Не получилось скопировать журнал");
+    say(clip::put(hwnd_, all) ? "Журнал скопирован" : "Не получилось скопировать журнал");
 }
 
 // --- поле ввода ---
@@ -1445,155 +1425,28 @@ void MainWindow::copyLog() {
 void MainWindow::openEditor(EditTarget target, int action, const std::wstring& value) {
     editTarget_ = target;
     editAction_ = action;
-    editValue_ = value;
-    // как в обычном поле: открыли - весь текст выделен, первый же символ его заменит
-    editState_.caret = editValue_.size();
-    editState_.selFrom = 0;
-    editState_.selTo = editValue_.size();
-    editState_.scrollX = 0.f;
-    editState_.caretOn = true;
-    caretSince_ = GetTickCount64();
+    // подписку целиком вставляют из буфера, остальные поля - одна строка
+    const bool multiline = target == EditTarget::Add;
+    input_.open(value, multiline ? 100000u : 512u, !multiline);
+    input_.wake(GetTickCount64());
     updateTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::syncSearch() {
     // поиск применяется прямо по мере набора
-    if (editTarget_ == EditTarget::AppSearch) appSearch_ = editValue_;
-    else if (editTarget_ == EditTarget::ServerSearch) serverSearch_ = editValue_;
+    if (editTarget_ == EditTarget::AppSearch) appSearch_ = input_.value();
+    else if (editTarget_ == EditTarget::ServerSearch) serverSearch_ = input_.value();
     else return;
     scroll_[(int)tab_] = scrollTarget_[(int)tab_] = 0.f;
-}
-
-void MainWindow::deleteSelection() {
-    if (editState_.selTo <= editState_.selFrom) return;
-    editValue_.erase(editState_.selFrom, editState_.selTo - editState_.selFrom);
-    editState_.caret = editState_.selFrom;
-    editState_.selFrom = editState_.selTo = editState_.caret;
-}
-
-void MainWindow::insertText(const std::wstring& piece) {
-    deleteSelection();
-    const size_t limit = editTarget_ == EditTarget::Add ? 100000u : 512u;
-    if (editValue_.size() + piece.size() > limit) return;
-    editValue_.insert(editState_.caret, piece);
-    editState_.caret += piece.size();
-    editState_.selFrom = editState_.selTo = editState_.caret;
-    syncSearch();
-}
-
-void MainWindow::moveCaret(int delta, bool select) {
-    const size_t before = editState_.caret;
-    if (delta < 0) editState_.caret = editState_.caret >= size_t(-delta) ? editState_.caret + delta : 0;
-    else editState_.caret = std::min(editValue_.size(), editState_.caret + size_t(delta));
-
-    if (!select) {
-        editState_.selFrom = editState_.selTo = editState_.caret;
-        return;
-    }
-    // тянем выделение от того края, который не двигается
-    size_t anchor = before == editState_.selFrom ? editState_.selTo : editState_.selFrom;
-    if (editState_.selTo <= editState_.selFrom) anchor = before;
-    editState_.selFrom = std::min(anchor, editState_.caret);
-    editState_.selTo = std::max(anchor, editState_.caret);
-}
-
-void MainWindow::copySelection(bool cut) {
-    if (editState_.selTo <= editState_.selFrom) return;
-    const std::wstring piece = editValue_.substr(editState_.selFrom, editState_.selTo - editState_.selFrom);
-    if (OpenClipboard(hwnd_)) {
-        const size_t bytes = (piece.size() + 1) * sizeof(wchar_t);
-        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        bool copied = false;
-        if (memory) {
-            void* target = GlobalLock(memory);
-            if (target) {
-                memcpy(target, piece.c_str(), bytes);
-                GlobalUnlock(memory);
-                if (EmptyClipboard()) copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
-            }
-            if (!copied) GlobalFree(memory);
-        }
-        CloseClipboard();
-    }
-    if (cut) {
-        deleteSelection();
-        syncSearch();
-    }
-}
-
-// true если клавишу обработали и дальше ее пускать не надо
-bool MainWindow::handleEditKey(WPARAM key) {
-    if (editTarget_ == EditTarget::None) return false;
-    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    caretSince_ = GetTickCount64();
-    editState_.caretOn = true;
-
-    switch (key) {
-    case VK_RETURN: closeEditor(true); return true;
-    case VK_ESCAPE: closeEditor(false); return true;
-    case VK_LEFT: moveCaret(-1, shift); return true;
-    case VK_RIGHT: moveCaret(1, shift); return true;
-    case VK_HOME: moveCaret(-(int)editState_.caret, shift); return true;
-    case VK_END: moveCaret((int)(editValue_.size() - editState_.caret), shift); return true;
-    case VK_BACK:
-        if (editState_.selTo > editState_.selFrom) deleteSelection();
-        else if (editState_.caret > 0) {
-            editValue_.erase(editState_.caret - 1, 1);
-            editState_.caret--;
-            editState_.selFrom = editState_.selTo = editState_.caret;
-        }
-        syncSearch();
-        return true;
-    case VK_DELETE:
-        if (editState_.selTo > editState_.selFrom) deleteSelection();
-        else if (editState_.caret < editValue_.size()) editValue_.erase(editState_.caret, 1);
-        syncSearch();
-        return true;
-    case 'A':
-        if (!ctrl) return false;
-        editState_.selFrom = 0;
-        editState_.selTo = editValue_.size();
-        editState_.caret = editValue_.size();
-        return true;
-    case 'C':
-        if (!ctrl) return false;
-        copySelection(false);
-        return true;
-    case 'X':
-        if (!ctrl) return false;
-        copySelection(true);
-        return true;
-    case 'V': {
-        if (!ctrl) return false;
-        if (!OpenClipboard(hwnd_)) return true;
-        std::wstring piece;
-        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-            if (const wchar_t* locked = (const wchar_t*)GlobalLock(data)) {
-                piece = locked;
-                GlobalUnlock(data);
-            }
-        }
-        CloseClipboard();
-        // перевод строки в однострочном поле не нужен
-        if (editTarget_ != EditTarget::Add) {
-            for (wchar_t& c : piece) {
-                if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
-            }
-        }
-        insertText(piece);
-        return true;
-    }
-    default: return false;
-    }
 }
 
 void MainWindow::closeEditor(bool commit) {
     if (editTarget_ == EditTarget::None) return;
     const EditTarget target = editTarget_;
-    const std::wstring value = editValue_;
+    const std::wstring value = input_.value();
 
+    // набранное не теряем даже при отмене: вернутся в поле, когда его откроют снова
     if (target == EditTarget::AppSearch) appSearch_ = value;
     if (target == EditTarget::ServerSearch) serverSearch_ = value;
     if (target == EditTarget::Add) addDraft_ = value;
@@ -1601,8 +1454,7 @@ void MainWindow::closeEditor(bool commit) {
 
     editTarget_ = EditTarget::None;
     editAction_ = ActNone;
-    editValue_.clear();
-    editState_ = w::FieldEdit{};
+    input_.close();
     updateTimer();
 
     if (commit) {
@@ -1617,6 +1469,7 @@ void MainWindow::closeEditor(bool commit) {
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
+
 
 // --- трей ---
 

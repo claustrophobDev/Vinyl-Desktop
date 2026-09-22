@@ -13,12 +13,14 @@
 #include "app/Processes.h"
 #include "ui/Actions.h"
 #include "ui/Painter.h"
+#include "ui/TextInput.h"
 #include "ui/Widgets.h"
 #include "ui/views/ConnectionsView.h"
 #include "ui/views/HomeView.h"
 #include "ui/views/RoutesView.h"
 #include "ui/views/ServersView.h"
 #include "ui/views/SettingsView.h"
+#include "vpn/SystemProxy.h"
 #include "vpn/Tunnel.h"
 #include "vpn/Stats.h"
 
@@ -78,14 +80,10 @@ private:
     void setTab(Tab tab);
     void say(const std::string& message);
 
-    // поле ввода рисуем сами, системный EDIT мигал и лез прямоугольником поверх
+    // Само поле живет в TextInput, окно только решает, куда девать набранное.
     void openEditor(EditTarget target, int action, const std::wstring& text);
     void closeEditor(bool commit);
-    bool handleEditKey(WPARAM key);
-    void insertText(const std::wstring& piece);
-    void deleteSelection();
-    void moveCaret(int delta, bool select);
-    void copySelection(bool cut);
+    // поиск применяется по мере набора, поэтому текст уезжает в фильтр сразу
     void syncSearch();
 
     void addTray();
@@ -173,11 +171,9 @@ private:
     VpnState vpn_ = VpnState::Stopped;
     std::wstring vpnError_;
 
+    TextInput input_;
     EditTarget editTarget_ = EditTarget::None;
     int editAction_ = ActNone;
-    std::wstring editValue_;
-    w::FieldEdit editState_;
-    ULONGLONG caretSince_ = 0;
     D2D1_RECT_F editRect_ = {};
     std::wstring appSearch_;
     std::wstring serverSearch_;

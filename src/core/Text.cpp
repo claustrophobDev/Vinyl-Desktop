@@ -55,6 +55,14 @@ std::string lower(const std::string& s) {
     return out;
 }
 
+std::wstring lowerW(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& c : out) {
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+    }
+    return out;
+}
+
 bool startsWith(const std::string& s, const std::string& part) {
     return s.size() >= part.size() && s.compare(0, part.size(), part) == 0;
 }

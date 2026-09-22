@@ -6,7 +6,7 @@
 namespace install {
 
 // отсюда же сборщик берет номер для имени папки, так что менять версию надо тут
-inline const char* kVersion = "1.9.1";
+inline const char* kVersion = "1.10.0";
 inline const wchar_t* kDisplayName = L"Vinyl";
 
 bool isRegistered();

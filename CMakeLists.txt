@@ -37,10 +37,12 @@ add_library(vinyl_core STATIC
     src/net/Update.cpp
     src/net/Whoami.cpp
     src/vpn/Stats.cpp
+    src/vpn/SystemProxy.cpp
     src/vpn/Tunnel.cpp
     src/app/AppModel.cpp
     src/app/Autostart.cpp
     src/app/Elevation.cpp
+    src/app/Env.cpp
     src/app/Install.cpp
     src/app/Log.cpp
     src/app/Paths.cpp
@@ -69,10 +71,12 @@ configure_file(res/app.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/app.manifest @ONL
 
 add_executable(vinyl WIN32
     src/main.cpp
+    src/ui/Clipboard.cpp
     src/ui/FlagPainter.cpp
     src/ui/Format.cpp
     src/ui/MainWindow.cpp
     src/ui/Painter.cpp
+    src/ui/TextInput.cpp
     src/ui/Widgets.cpp
     src/ui/views/ConnectionsView.cpp
     src/ui/views/HomeView.cpp
@@ -115,8 +119,8 @@ add_test(NAME layers COMMAND powershell -ExecutionPolicy Bypass -File
 
 # тесты на логику: ctest или просто запустить exe
 enable_testing()
-add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp)
-target_link_libraries(vinyl_tests PRIVATE vinyl_core)
+add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp src/ui/TextInput.cpp src/ui/Clipboard.cpp)
+target_link_libraries(vinyl_tests PRIVATE vinyl_core user32)
 add_test(NAME logic COMMAND vinyl_tests)
 
 # поднимает ядро на безопасном конфиге (без tun) и проверяет, что оно закрывается

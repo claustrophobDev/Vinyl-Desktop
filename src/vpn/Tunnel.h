@@ -44,10 +44,6 @@ public:
 
     VpnState state() const { return state_.load(); }
 
-    // В режиме системного прокси адрес прописывает само ядро и само же убирает при
-    // остановке. Но если его прибили силой, адрес остается и человек сидит без интернета,
-    // поэтому при запуске программы подчищаем за собой.
-    static void clearStaleSystemProxy();
     // порт локального api выбирается при запуске, статистика читает его отсюда
     int apiPort() const { return apiPort_.load(); }
     std::string message() const;

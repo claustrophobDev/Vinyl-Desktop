@@ -40,8 +40,8 @@ std::wstring prettify(const std::string& exe) {
 
 } // namespace
 
-std::vector<Item> running() {
-    std::vector<Item> out;
+std::vector<std::string> allNames() {
+    std::vector<std::string> out;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return out;
 
@@ -52,14 +52,22 @@ std::vector<Item> running() {
     if (Process32FirstW(snapshot, &entry)) {
         do {
             std::string exe = text::lower(text::narrow(entry.szExeFile));
-            if (exe.empty() || boring(exe)) continue;
-            if (!seen.insert(exe).second) continue;
-            out.push_back({ exe, prettify(exe) });
+            if (exe.empty() || !seen.insert(exe).second) continue;
+            out.push_back(exe);
         } while (Process32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
 
-    std::sort(out.begin(), out.end(), [](const Item& a, const Item& b) { return a.exe < b.exe; });
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<Item> running() {
+    std::vector<Item> out;
+    for (const std::string& exe : allNames()) {
+        if (boring(exe)) continue;
+        out.push_back({ exe, prettify(exe) });
+    }
     return out;
 }
 

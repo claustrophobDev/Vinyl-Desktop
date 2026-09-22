@@ -2,12 +2,15 @@
 #include <shellapi.h>
 
 #include <string>
+#include <thread>
 
 #include "ui/MainWindow.h"
 #include "app/Elevation.h"
+#include "app/Env.h"
 #include "app/Install.h"
 #include "app/Log.h"
 #include "app/Paths.h"
+#include "vpn/SystemProxy.h"
 #include "vpn/Tunnel.h"
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
@@ -54,8 +57,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
     applog::open();
     applog::line(tray ? "запуск в трее" : "запуск");
 
+    // Снимок машины в журнал. Отдельным потоком: опрос процессов и адаптеров занимает
+    // доли секунды, но окно из-за них открываться позже не должно.
+    std::thread probe([] { env::writeToLog(env::take()); });
+
     // в прошлый раз ядро могли прибить вместе с настройками прокси в системе
-    Tunnel::clearStaleSystemProxy();
+    sysproxy::restore();
+
+    // поток снимка надо дождаться на любом выходе, иначе рантайм убьет процесс
+    struct Joiner {
+        std::thread& worker;
+        ~Joiner() { if (worker.joinable()) worker.join(); }
+    } joiner{ probe };
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
@@ -76,6 +89,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
         DispatchMessageW(&msg);
     }
 
+    // снимок дописывается в журнал, закрывать журнал раньше нельзя
+    probe.join();
     CoUninitialize();
     applog::line("выход");
     applog::close();

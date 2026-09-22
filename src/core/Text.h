@@ -15,6 +15,9 @@ std::string sanitizeUtf8(const std::string& s);
 
 std::string trim(const std::string& s);
 std::string lower(const std::string& s);
+// Только латиница: имена адаптеров и файлов сравниваем ей, а трогать турецкую i
+// и прочие местные правила нам ни к чему.
+std::wstring lowerW(const std::wstring& s);
 bool startsWith(const std::string& s, const std::string& part);
 bool contains(const std::string& s, char c);
 

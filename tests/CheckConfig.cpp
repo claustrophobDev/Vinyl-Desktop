@@ -9,6 +9,7 @@
 
 #include <windows.h>
 
+#include "app/Env.h"
 #include "app/Log.h"
 #include "app/Paths.h"
 #include "core/Errors.h"
@@ -384,6 +385,12 @@ static int checkStress(int cycles) {
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--env") {
+        // тот же снимок, что уходит в журнал при запуске: удобно спросить у человека,
+        // не заставляя его искать файл журнала
+        for (const std::string& line : env::describe(env::take())) printf("%s\n", line.c_str());
+        return 0;
+    }
     if (argc >= 2 && std::string(argv[1]) == "--stoptest") {
         return checkStop();
     }

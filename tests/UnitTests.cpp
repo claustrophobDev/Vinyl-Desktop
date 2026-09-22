@@ -12,10 +12,13 @@
 #include "core/ProxyUri.h"
 #include "core/SingBoxConfig.h"
 #include "core/Text.h"
+#include "app/Env.h"
 #include "data/Storage.h"
 #include "net/Update.h"
 #include "net/Whoami.h"
 #include "ui/Format.h"
+#include "vpn/SystemProxy.h"
+#include "ui/TextInput.h"
 
 namespace {
 
@@ -839,6 +842,220 @@ void testUpdate() {
     CHECK(!update::isNewer("никакая", "2.2.0"));
 }
 
+// --- поле ввода ---
+
+// буфер обмена в тестах не трогаем: ctrl+c/v уйдут в систему и утащат чужой текст
+void testTextInput() {
+    group("поле ввода");
+
+    TextInput in;
+    CHECK(!in.active());
+    // закрытое поле клавиши не ест, иначе окно перестанет слышать пробел и F5
+    CHECK(in.key(VK_LEFT, false, false, nullptr) == TextInput::Key::Ignored);
+
+    in.open(L"старое", 512, true);
+    CHECK(in.active());
+    // открыли - весь текст выделен, первый символ его заменит
+    EQ((long long)in.state().selFrom, 0);
+    EQ((long long)in.state().selTo, 6);
+    in.insert(L"н");
+    EQ(in.value(), std::wstring(L"н"));
+    EQ((long long)in.state().caret, 1);
+
+    in.insert(L"овое");
+    EQ(in.value(), std::wstring(L"новое"));
+
+    // каретка ходит и упирается в края, а не улетает в минус
+    in.moveCaret(-100, false);
+    EQ((long long)in.state().caret, 0);
+    in.moveCaret(100, false);
+    EQ((long long)in.state().caret, 5);
+
+    // shift тянет выделение от неподвижного края
+    in.moveCaret(-2, true);
+    EQ((long long)in.state().selFrom, 3);
+    EQ((long long)in.state().selTo, 5);
+    in.moveCaret(-1, true);
+    EQ((long long)in.state().selFrom, 2);
+    EQ((long long)in.state().selTo, 5);
+    // и схлопывается, когда идем обратно без shift
+    in.moveCaret(1, false);
+    EQ((long long)in.state().selFrom, (long long)in.state().selTo);
+
+    // home и end
+    CHECK(in.key(VK_HOME, false, false, nullptr) == TextInput::Key::Handled);
+    EQ((long long)in.state().caret, 0);
+    CHECK(in.key(VK_END, false, false, nullptr) == TextInput::Key::Handled);
+    EQ((long long)in.state().caret, 5);
+
+    // backspace на пустом месте ничего не ломает
+    in.key(VK_HOME, false, false, nullptr);
+    CHECK(in.key(VK_BACK, false, false, nullptr) == TextInput::Key::Handled);
+    EQ(in.value(), std::wstring(L"новое"));
+    CHECK(in.key(VK_DELETE, false, false, nullptr) == TextInput::Key::Handled);
+    EQ(in.value(), std::wstring(L"овое"));
+
+    // вставка поверх выделения заменяет его
+    in.selectAll();
+    in.insert(L"текст");
+    EQ(in.value(), std::wstring(L"текст"));
+    // delete с выделением убирает кусок целиком
+    in.selectAll();
+    CHECK(in.key(VK_DELETE, false, false, nullptr) == TextInput::Key::Handled);
+    EQ(in.value(), std::wstring(L""));
+
+    // enter и escape поле не решает само: что делать, знает окно
+    CHECK(in.key(VK_RETURN, false, false, nullptr) == TextInput::Key::Commit);
+    CHECK(in.key(VK_ESCAPE, false, false, nullptr) == TextInput::Key::Cancel);
+    // буква без ctrl уходит в WM_CHAR, ловить ее тут нельзя
+    CHECK(in.key('A', false, false, nullptr) == TextInput::Key::Ignored);
+    CHECK(in.key('V', false, false, nullptr) == TextInput::Key::Ignored);
+
+    // потолок длины: лишнее не лезет и не обрезается на полпути
+    TextInput tight;
+    tight.open(L"", 5, true);
+    tight.insert(L"абв");
+    tight.insert(L"гдеё");
+    EQ(tight.value(), std::wstring(L"абв"));
+    tight.insert(L"гд");
+    EQ(tight.value(), std::wstring(L"абвгд"));
+
+    // счетчик правок: по нему окно понимает, что текст изменился и пора фильтровать
+    TextInput counted;
+    counted.open(L"аб", 512, true);
+    const unsigned before = counted.revision();
+    counted.moveCaret(-1, false);
+    counted.moveCaret(1, true);
+    EQ((long long)counted.revision(), (long long)before);
+    counted.insert(L"в");
+    CHECK(counted.revision() != before);
+
+    // клик мимо конца строки ставит каретку в конец, а не за него
+    counted.placeCaret(9999);
+    EQ((long long)counted.state().caret, (long long)counted.value().size());
+
+    // закрытое поле пустое: черновик держит окно, а не поле
+    counted.close();
+    CHECK(!counted.active());
+    EQ(counted.value(), std::wstring(L""));
+
+    // каретка мигает от последней активности, полпериода - 530 мс
+    TextInput blinking;
+    blinking.open(L"", 512, true);
+    blinking.wake(100000);
+    CHECK(blinking.state().caretOn);
+    CHECK(!blinking.blink(100100));
+    CHECK(blinking.blink(100700));
+    CHECK(!blinking.state().caretOn);
+    CHECK(blinking.blink(101200));
+    CHECK(blinking.state().caretOn);
+}
+
+// --- разбор машины ---
+
+void testEnv() {
+    group("машина");
+
+    // hyper-v, wsl и docker поднимают свои адаптеры и путают автовыбор интерфейса
+    CHECK(env::classify(L"Hyper-V Virtual Ethernet Adapter", 6) == env::Link::Virtual);
+    CHECK(env::classify(L"Hyper-V Virtual Ethernet Adapter #2", 6) == env::Link::Virtual);
+    CHECK(env::classify(L"VMware Virtual Ethernet Adapter for VMnet8", 6) == env::Link::Virtual);
+    CHECK(env::classify(L"VirtualBox Host-Only Ethernet Adapter", 6) == env::Link::Virtual);
+    CHECK(env::classify(L"Microsoft KM-TEST Loopback Adapter", 6) == env::Link::Virtual);
+
+    // чужие туннели: из-за них дерутся маршруты по умолчанию
+    CHECK(env::classify(L"WireGuard Tunnel", 6) == env::Link::Tunnel);
+    CHECK(env::classify(L"TAP-Windows Adapter V9", 6) == env::Link::Tunnel);
+    CHECK(env::classify(L"Wintun Userspace Tunnel", 6) == env::Link::Tunnel);
+    CHECK(env::classify(L"Cloudflare WARP", 6) == env::Link::Tunnel);
+    CHECK(env::classify(L"Cisco AnyConnect Virtual Miniport Adapter", 6) == env::Link::Tunnel);
+    // на sing-box работаем не только мы: такой адаптер оставляют и соседние клиенты
+    CHECK(env::classify(L"sing-tun Tunnel", 6) == env::Link::Tunnel);
+    CHECK(env::classify(L"Tailscale Tunnel", 6) == env::Link::Tunnel);
+    // teredo и isatap приходят с типом туннеля и без говорящего имени
+    CHECK(env::classify(L"Teredo Tunneling Pseudo-Interface", 131) == env::Link::Tunnel);
+
+    // обычные сетевые карты
+    CHECK(env::classify(L"Realtek PCIe GbE Family Controller", 6) == env::Link::Physical);
+    CHECK(env::classify(L"Intel(R) Wi-Fi 6 AX201 160MHz", 71) == env::Link::Physical);
+    CHECK(env::classify(L"MediaTek Wi-Fi 6 MT7921 Wireless LAN Card", 71) == env::Link::Physical);
+
+    CHECK(env::classify(L"Software Loopback Interface 1", 24) == env::Link::Loopback);
+    // петлю определяем по типу: имя у нее в разных локалях свое
+    CHECK(env::classify(L"Интерфейс замыкания на себя", 24) == env::Link::Loopback);
+
+    // регистр в описаниях адаптеров какой угодно
+    CHECK(env::classify(L"HYPER-V VIRTUAL ETHERNET ADAPTER", 6) == env::Link::Virtual);
+
+    // соседи по машине: антивирусы и другие клиенты
+    CHECK(env::knownSecurity("avp.exe") != nullptr);
+    CHECK(env::knownSecurity("ekrn.exe") != nullptr);
+    CHECK(env::knownSecurity("chrome.exe") == nullptr);
+    CHECK(env::knownRival("nekobox.exe") != nullptr);
+    CHECK(env::knownRival("wireguard.exe") != nullptr);
+    CHECK(env::knownRival("happ.exe") != nullptr);
+    // себя соперником не считаем, иначе будем ругаться на собственное ядро
+    CHECK(env::knownRival("sing-box.exe") == nullptr);
+    CHECK(env::knownRival("vinyl.exe") == nullptr);
+
+    EQ(text::lowerW(L"Hyper-V ADAPTER"), std::wstring(L"hyper-v adapter"));
+    // русские буквы латинским правилом не трогаем
+    EQ(text::lowerW(L"Сеть"), std::wstring(L"Сеть"));
+}
+
+// --- уборка системного прокси ---
+
+// Живьем это не проверить: чтобы увидеть ошибку, надо сначала сломать человеку
+// интернет. Поэтому решение отделено от реестра и проверяется тут.
+void testSystemProxy() {
+    group("системный прокси");
+
+    CHECK(sysproxy::ours(L"127.0.0.1:12080"));
+    // порт мог сдвинуться, если основной был занят
+    CHECK(sysproxy::ours(L"127.0.0.1:12081"));
+    // винда умеет хранить разные адреса по протоколам, наш может быть в середине строки
+    CHECK(sysproxy::ours(L"http=127.0.0.1:12080;https=127.0.0.1:12080"));
+    CHECK(!sysproxy::ours(L"proxy.company.local:3128"));
+    CHECK(!sysproxy::ours(L"127.0.0.1:8080"));
+    CHECK(!sysproxy::ours(L""));
+
+    sysproxy::Saved nothing;
+
+    // Прокси выключен — не наше дело.
+    CHECK(sysproxy::plan(false, L"127.0.0.1:12080", nothing).action == sysproxy::Plan::Action::Leave);
+
+    // Чужой прокси не трогаем никогда, даже если запись о старом у нас есть.
+    sysproxy::Saved corporate;
+    corporate.valid = true;
+    corporate.enabled = true;
+    corporate.server = L"proxy.company.local:3128";
+    CHECK(sysproxy::plan(true, L"proxy.company.local:3128", corporate).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(true, L"10.0.0.1:8080", nothing).action == sysproxy::Plan::Action::Leave);
+
+    // Остался наш адрес, а до нас было пусто — просто убираем.
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", nothing).action == sysproxy::Plan::Action::Clear);
+
+    // Остался наш адрес, а до нас стоял корпоративный — возвращаем корпоративный.
+    corporate.skip = L"*.company.local;<local>";
+    const sysproxy::Plan back = sysproxy::plan(true, L"127.0.0.1:12080", corporate);
+    CHECK(back.action == sysproxy::Plan::Action::Restore);
+    EQ(back.server, std::wstring(L"proxy.company.local:3128"));
+    EQ(back.skip, std::wstring(L"*.company.local;<local>"));
+
+    // Запись есть, но прокси до нас был выключен — возвращать нечего, убираем.
+    sysproxy::Saved wasOff;
+    wasOff.valid = true;
+    wasOff.enabled = false;
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", wasOff).action == sysproxy::Plan::Action::Clear);
+
+    // Битая запись: включено, а адреса нет. Включать пустой прокси нельзя, это и есть
+    // "интернет пропал", только нашими руками.
+    sysproxy::Saved broken;
+    broken.valid = true;
+    broken.enabled = true;
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", broken).action == sysproxy::Plan::Action::Clear);
+}
+
 } // namespace
 
 int main() {
@@ -853,6 +1070,9 @@ int main() {
     testServerSort();
     testWhoami();
     testUpdate();
+    testTextInput();
+    testEnv();
+    testSystemProxy();
 
     printf("\n----------------------------------------\n");
     if (gFailed == 0) {
