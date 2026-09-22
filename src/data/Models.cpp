@@ -153,6 +153,16 @@ const char* dnsAddress(RemoteDns d) {
     return "1.1.1.1";
 }
 
+const char* siteModeKey(SiteMode m) {
+    return m == SiteMode::Only ? "ONLY" : "BYPASS";
+}
+
+bool siteModeFromKey(const std::string& key, SiteMode& out) {
+    if (key == "BYPASS") { out = SiteMode::Bypass; return true; }
+    if (key == "ONLY")   { out = SiteMode::Only;   return true; }
+    return false;
+}
+
 const char* transportKey(Transport t) {
     return t == Transport::Proxy ? "PROXY" : "TUNNEL";
 }

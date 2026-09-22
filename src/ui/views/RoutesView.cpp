@@ -64,7 +64,10 @@ float RoutesView::draw(ViewContext& c, D2D1_RECT_F area) {
     const float width = list.right - list.left - p.dp(10.f);
     float y = list.top + p.dp(8.f);
     y = drawMode(c, list, y, width);
-    y = drawPresets(c, list, y, width);
+    y = drawSiteMode(c, list, y, width);
+    // Готовые наборы говорят "пустить мимо VPN". В режиме, где мимо идет вообще все,
+    // они просто ни о чем, поэтому и не показываем.
+    if (c.state.routing.siteMode == SiteMode::Bypass) y = drawPresets(c, list, y, width);
     y = drawDomains(c, list, y, width);
     y = drawApps(c, list, y, width, dy);
 
@@ -113,6 +116,36 @@ float RoutesView::drawMode(ViewContext& c, D2D1_RECT_F list, float y, float widt
     return y + p.dp(28.f);
 }
 
+float RoutesView::drawSiteMode(ViewContext& c, D2D1_RECT_F list, float y, float width) {
+    Painter& p = c.p;
+    const bool onlyListed = c.state.routing.siteMode == SiteMode::Only;
+    sectionTitle(c, list, y, width, L"Сайты");
+    y += p.dp(36.f);
+
+    const wchar_t* icons[] = { glyph::globe, glyph::shield };
+    const wchar_t* titles[] = { L"Все через VPN", L"Только выбранные" };
+    const wchar_t* details[] = { L"Список ниже — напрямую", L"Всё напрямую, список — через VPN" };
+    const float gap = p.dp(12.f);
+    const float tileWidth = (width - gap) / 2.f;
+    for (int i = 0; i < 2; ++i) {
+        const bool selected = (i == 1) == onlyListed;
+        const float x = list.left + i * (tileWidth + gap);
+        const D2D1_RECT_F tile = D2D1::RectF(x, y, x + tileWidth, y + p.dp(104.f));
+        w::cardButton(c.ui, tile, ActSiteModeBase + i, selected);
+        p.text(icons[i], Font::Icon,
+               D2D1::RectF(x + p.dp(20.f), y + p.dp(16.f), x + p.dp(44.f), y + p.dp(42.f)),
+               selected ? theme::accentBright : theme::textMuted, Align::Center, VAlign::Middle);
+        w::checkCircle(c.ui, D2D1::Point2F(tile.right - p.dp(25.f), y + p.dp(29.f)), selected);
+        p.text(titles[i], Font::TitleMedium,
+               D2D1::RectF(x + p.dp(20.f), y + p.dp(52.f), tile.right - p.dp(16.f), y + p.dp(76.f)),
+               selected ? theme::text : theme::textSecond, Align::Left, VAlign::Middle);
+        p.text(details[i], Font::BodyMedium,
+               D2D1::RectF(x + p.dp(20.f), y + p.dp(74.f), tile.right - p.dp(16.f), y + p.dp(96.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
+    }
+    return y + p.dp(104.f) + p.dp(26.f);
+}
+
 float RoutesView::drawPresets(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
     const Routing& routing = c.state.routing;
@@ -139,7 +172,8 @@ float RoutesView::drawPresets(ViewContext& c, D2D1_RECT_F list, float y, float w
 float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
     const auto& domains = c.state.routing.directDomains;
-    sectionTitle(c, list, y, width, L"Исключения для сайтов",
+    const bool onlyListed = c.state.routing.siteMode == SiteMode::Only;
+    sectionTitle(c, list, y, width, onlyListed ? L"Эти сайты через VPN" : L"Исключения для сайтов",
                  domains.empty() ? L"" : std::to_wstring(domains.size()) + L" в списке");
     y += p.dp(36.f);
 

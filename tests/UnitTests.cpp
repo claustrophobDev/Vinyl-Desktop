@@ -567,6 +567,41 @@ void testConfig() {
     AppState reloaded = Storage::fromJson(Storage::toJson(withProxy));
     CHECK(reloaded.settings.transport == Transport::Proxy);
 
+    // Режим "только выбранные сайты": все идет напрямую, список — через туннель.
+    Routing onlySites;
+    onlySites.siteMode = SiteMode::Only;
+    onlySites.directDomains = { "rutracker.org", "https://Youtube.com/watch" };
+    onlySites.directRuSites = true;   // наборы рф-сайтов в этом режиме не нужны
+    Json onlyConfig2 = Json::parse(SingBoxConfig::build(proxy, onlySites, settings,
+                                                        SingBoxConfig::Ports(), "C:\\vinyl\\geo"));
+    EQ(onlyConfig2["route"]["final"].get<std::string>(), "direct");
+    EQ(onlyConfig2["dns"]["final"].get<std::string>(), "dns-local");
+    CHECK(onlyConfig2["route"].find("rule_set") == onlyConfig2["route"].end());
+
+    bool listedGoesToProxy = false;
+    for (const Json& rule : onlyConfig2["route"]["rules"]) {
+        if (rule.find("domain_suffix") == rule.end()) continue;
+        if (rule.value("outbound", "") != "proxy") continue;
+        for (const Json& item : rule["domain_suffix"]) {
+            if (item.get<std::string>() == "rutracker.org") listedGoesToProxy = true;
+        }
+    }
+    CHECK(listedGoesToProxy);
+
+    // адреса для этих сайтов спрашиваем через туннель: местный резолвер врет на блокировках
+    bool listedAsksRemote = false;
+    for (const Json& rule : onlyConfig2["dns"]["rules"]) {
+        if (rule.value("server", "") == "dns-remote") listedAsksRemote = true;
+        // подавление AAAA тут ни к чему: список идет в туннель
+        CHECK(rule.value("action", "") != "predefined");
+    }
+    CHECK(listedAsksRemote);
+
+    // режим переживает перезапуск
+    AppState withSiteMode;
+    withSiteMode.routing.siteMode = SiteMode::Only;
+    CHECK(Storage::fromJson(Storage::toJson(withSiteMode)).routing.siteMode == SiteMode::Only);
+
     // Группа автовыбора: ядро само меряет задержку и держит лучший сервер.
     SingBoxConfig::Target target;
     target.group.push_back({ "srv-a", LinkParser::toProxy("trojan://p@a.tld:443", "srv-a") });

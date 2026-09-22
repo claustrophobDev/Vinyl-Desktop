@@ -41,6 +41,7 @@ enum Action {
     ActUseProxyMode = 88,    // с карточки ошибки: включить режим без прав и подключиться
     ActCheckIp,              // спросить у сети, с какого адреса нас видно
     ActLogSourceBase = 90,   // +0..1 чей журнал показываем: ядра или свой
+    ActSiteModeBase = 92,    // +0..1 список сайтов: мимо VPN или только через VPN
 
     ActServerBase = 0x1000000,
     ActServerDelete = 0x2000000,
@@ -58,3 +59,4 @@ static_assert(ActPaste > ActNavBase + 4);
 static_assert(ActServerBase > ActTransportBase + 1);
 static_assert(ActUseProxyMode > ActSortBase + 3);
 static_assert(ActLogSourceBase > ActCheckIp);
+static_assert(ActSiteModeBase > ActLogSourceBase + 1);

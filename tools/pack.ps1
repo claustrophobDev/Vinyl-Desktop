@@ -124,6 +124,27 @@ if ($geoReady -ne $geoFiles.Count) {
     Write-Host "Без них маршруты по спискам просто не включатся, подключение при этом работает."
 }
 
+# --- лицензии ---
+# Своя лицензия и тексты чужих. sing-box под GPL-3.0, wintun под своей лицензией:
+# их тексты обязаны ехать вместе с бинарниками.
+$licOut = Join-Path $out "licenses"
+New-Item -ItemType Directory -Force -Path $licOut | Out-Null
+Copy-Item "LICENSE" (Join-Path $out "LICENSE.txt") -Force
+Copy-Item "THIRD-PARTY-NOTICES.md" $out -Force
+
+$licSources = @(
+    @{ name = "sing-box-LICENSE.txt";       path = Join-Path $Deps "sing-box-1.14.0-windows-amd64\LICENSE" },
+    @{ name = "wintun-LICENSE.txt";         path = Join-Path $Deps "wintun\LICENSE.txt" },
+    @{ name = "nlohmann-json-LICENSE.txt";  path = Join-Path $Deps "licenses\nlohmann-json-LICENSE.txt" }
+)
+foreach ($item in $licSources) {
+    if (Test-Path $item.path) {
+        Copy-Item $item.path (Join-Path $licOut $item.name) -Force
+    } else {
+        Write-Host "нет текста лицензии: $($item.path)"
+    }
+}
+
 # короткая инструкция для того кто распакует
 $readme = @"
 Vinyl $version
@@ -141,6 +162,7 @@ Vinyl $version
   data\        настройки, список серверов и логи
   core\        ядро sing-box и драйвер сетевого адаптера
   geo\         списки российских сайтов и подсетей
+  licenses\    лицензии компонентов других авторов
   uninstall.exe убирает Vinyl из списка программ и меню пуск
 
 Программа ничего не устанавливает в систему. Чтобы удалить полностью,

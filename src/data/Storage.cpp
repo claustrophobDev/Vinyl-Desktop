@@ -92,6 +92,7 @@ std::string toJson(const AppState& state) {
     routing["directDomains"] = state.routing.directDomains;
     routing["bypassBanks"] = state.routing.bypassBanks;
     routing["directRuSites"] = state.routing.directRuSites;
+    routing["siteMode"] = siteModeKey(state.routing.siteMode);
     root["routing"] = routing;
 
     Json settings = Json::object();
@@ -166,6 +167,7 @@ AppState fromJson(const std::string& text) {
         state.routing.directDomains = strings(r, "directDomains");
         state.routing.bypassBanks = boolean(r, "bypassBanks", true);
         state.routing.directRuSites = boolean(r, "directRuSites", false);
+        siteModeFromKey(str(r, "siteMode"), state.routing.siteMode);
     }
 
     auto settingsIt = root.find("settings");

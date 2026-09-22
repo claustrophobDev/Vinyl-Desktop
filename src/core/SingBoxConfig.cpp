@@ -255,11 +255,15 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
         if (seen.insert(domain).second) directDomains.push_back(domain);
     };
 
+    // В режиме Only список значит обратное: это единственные сайты, которые идут через
+    // туннель. Готовые наборы рф-сайтов там не нужны — напрямую и так идет все остальное.
+    const bool onlyListed = routing.siteMode == SiteMode::Only;
+
     for (const std::string& d : routing.directDomains) addDomain(d);
-    if (routing.directRuSites) {
+    if (!onlyListed && routing.directRuSites) {
         for (const std::string& d : ruDomains()) addDomain(d);
     }
-    if (routing.bypassBanks) {
+    if (!onlyListed && routing.bypassBanks) {
         for (const std::string& d : bankDomains()) addDomain(d);
     }
 
@@ -276,10 +280,10 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
         geoTags.push_back(set.tag);
         if (set.domains) geoDomainTags.push_back(set.tag);
     };
-    if (routing.directRuSites) {
+    if (!onlyListed && routing.directRuSites) {
         for (const GeoSet& set : kRuSites) addGeoSet(set);
     }
-    if (routing.bypassBanks) {
+    if (!onlyListed && routing.bypassBanks) {
         for (const GeoSet& set : kRuBanks) addGeoSet(set);
     }
 
@@ -303,24 +307,33 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
     if (!directDomains.empty()) {
         Json dnsRules = Json::array();
 
-        // AAAA для прямых доменов не отдаем вообще. Наружу такой трафик идет мимо
-        // туннеля, через физический интерфейс, а дома ipv6 обычно нет: dial на
-        // адрес вида 2a02:6b8::... падает с unreachable network, и рф-сайт просто
-        // не открывается. Пустой ответ с кодом NOERROR клиент понимает как
-        // "у домена только ipv4" и спокойно идет по A-записи.
-        Json noAaaa = Json::object();
-        noAaaa["domain_suffix"] = directDomains;
-        Json aaaaOnly = Json::array();
-        aaaaOnly.push_back("AAAA");
-        noAaaa["query_type"] = aaaaOnly;
-        noAaaa["action"] = "predefined";
-        noAaaa["rcode"] = "NOERROR";
-        dnsRules.push_back(noAaaa);
+        if (onlyListed) {
+            // Список идет через туннель, значит и адреса ему надо спрашивать там же:
+            // местный резолвер на заблокированные сайты отвечает чем попало.
+            Json rule = Json::object();
+            rule["domain_suffix"] = directDomains;
+            rule["server"] = kDnsRemote;
+            dnsRules.push_back(rule);
+        } else {
+            // AAAA для прямых доменов не отдаем вообще. Наружу такой трафик идет мимо
+            // туннеля, через физический интерфейс, а дома ipv6 обычно нет: dial на
+            // адрес вида 2a02:6b8::... падает с unreachable network, и рф-сайт просто
+            // не открывается. Пустой ответ с кодом NOERROR клиент понимает как
+            // "у домена только ipv4" и спокойно идет по A-записи.
+            Json noAaaa = Json::object();
+            noAaaa["domain_suffix"] = directDomains;
+            Json aaaaOnly = Json::array();
+            aaaaOnly.push_back("AAAA");
+            noAaaa["query_type"] = aaaaOnly;
+            noAaaa["action"] = "predefined";
+            noAaaa["rcode"] = "NOERROR";
+            dnsRules.push_back(noAaaa);
 
-        Json rule = Json::object();
-        rule["domain_suffix"] = directDomains;
-        rule["server"] = kDnsLocal;
-        dnsRules.push_back(rule);
+            Json rule = Json::object();
+            rule["domain_suffix"] = directDomains;
+            rule["server"] = kDnsLocal;
+            dnsRules.push_back(rule);
+        }
 
         dns["rules"] = dnsRules;
     }
@@ -341,7 +354,10 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
         dns["rules"].push_back(noAaaa);
         dns["rules"].push_back(rule);
     }
-    dns["final"] = kDnsRemote;
+    // В обычном режиме весь трафик идет в туннель, значит и dns по умолчанию туда же.
+    // В режиме "только выбранные" наоборот: по умолчанию все напрямую, и адреса спрашиваем
+    // у системы, иначе каждый запрос гонялся бы через сервер впустую.
+    dns["final"] = onlyListed ? kDnsLocal : kDnsRemote;
     const char* strategy = settings.ipv6 ? "prefer_ipv4" : "ipv4_only";
     dns["strategy"] = strategy;
 
@@ -378,7 +394,9 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
 
     // Прямые маршруты идут до отсечки ipv6, иначе рф-сайт с AAAA-записью попадал под
     // reject и браузер показывал обрыв соединения вместо страницы.
-    if (!directDomains.empty()) rules.push_back(domainRule(directDomains, kDirect));
+    if (!directDomains.empty()) {
+        rules.push_back(domainRule(directDomains, onlyListed ? LinkParser::kProxyTag : kDirect));
+    }
     if (!geoTags.empty()) rules.push_back(ruleSetRule(geoTags, kDirect));
     if (!viaDirect.empty()) rules.push_back(processRule(viaDirect, kDirect));
     if (!viaProxy.empty()) rules.push_back(processRule(viaProxy, LinkParser::kProxyTag));
@@ -394,8 +412,9 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
     Json route = Json::object();
     route["rules"] = rules;
     if (!geoSources.empty()) route["rule_set"] = geoSources;
-    // в режиме "только выбранные" все остальное идет мимо впн, поэтому финал другой
-    route["final"] = viaProxy.empty() ? LinkParser::kProxyTag : kDirect;
+    // Мимо туннеля все идет в двух случаях: когда выбраны отдельные программы и когда
+    // выбраны отдельные сайты. В обоих финал направляем напрямую.
+    route["final"] = (viaProxy.empty() && !onlyListed) ? LinkParser::kProxyTag : kDirect;
     // ядро само находит настоящий сетевой интерфейс, иначе его собственный трафик уйдет в свой же туннель
     route["auto_detect_interface"] = true;
     // strategy тут повторяет dns.strategy: в 1.14 старое поле еще читается, но именно этим

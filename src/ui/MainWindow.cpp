@@ -1181,6 +1181,10 @@ void MainWindow::onClick(int id) {
         setTab((Tab)(id - ActNavBase));
         return;
     }
+    if (id >= ActSiteModeBase && id < ActSiteModeBase + 2) {
+        model_.setSiteMode(id == ActSiteModeBase ? SiteMode::Bypass : SiteMode::Only);
+        return;
+    }
     if (id >= ActSortBase && id < ActSortBase + 4) {
         model_.setSort((ServerSort)(id - ActSortBase));
         return;

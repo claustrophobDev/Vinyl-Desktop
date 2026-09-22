@@ -704,6 +704,16 @@ void AppModel::setAppMode(AppMode mode) {
     setNeedReconnect(true);
 }
 
+void AppModel::setSiteMode(SiteMode mode) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.routing.siteMode == mode) return;
+        state_.routing.siteMode = mode;
+        saveLocked();
+    }
+    setNeedReconnect(true);
+}
+
 void AppModel::toggleApp(const std::string& exe) {
     {
         std::lock_guard<std::mutex> lock(mutex_);

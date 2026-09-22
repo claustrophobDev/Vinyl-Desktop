@@ -44,10 +44,20 @@ enum class AppMode { All, Only, Except };
 const char* appModeKey(AppMode m);
 bool appModeFromKey(const std::string& key, AppMode& out);
 
+// Что делать со списком сайтов. Bypass — обычный режим: всё через VPN, а эти мимо.
+// Only — наоборот: всё напрямую, через VPN только они. Для России второе ходовее:
+// быстрее и заметно меньше трафика гоняется через сервер.
+enum class SiteMode { Bypass, Only };
+
+const char* siteModeKey(SiteMode m);
+bool siteModeFromKey(const std::string& key, SiteMode& out);
+
 struct Routing {
     AppMode appMode = AppMode::All;
+    SiteMode siteMode = SiteMode::Bypass;
     // на телефоне тут были имена пакетов, тут имена процессов: telegram.exe и так далее
     std::vector<std::string> apps;
+    // в режиме Bypass это сайты мимо VPN, в режиме Only — наоборот, единственные через VPN
     std::vector<std::string> directDomains;
     bool bypassBanks = true;
     bool directRuSites = false;

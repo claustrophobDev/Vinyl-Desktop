@@ -424,6 +424,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    printf("\nтолько выбранные сайты через впн:\n");
+    {
+        Routing onlySites = routingFor(AppMode::All);
+        onlySites.siteMode = SiteMode::Only;
+        bad += dump(dir, "only-sites", kSamples[0].link, onlySites, settings);
+    }
+
     printf("\nгруппа автовыбора:\n");
     {
         // Собираем группу из всех протоколов сразу: так проверяется, что ядро принимает

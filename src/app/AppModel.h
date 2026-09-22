@@ -64,6 +64,7 @@ public:
 
     // маршруты
     void setAppMode(AppMode mode);
+    void setSiteMode(SiteMode mode);
     void toggleApp(const std::string& exe);
     bool addDomain(const std::string& domain);
     void removeDomain(const std::string& domain);
