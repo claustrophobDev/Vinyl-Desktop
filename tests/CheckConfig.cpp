@@ -19,6 +19,7 @@
 #include "data/Models.h"
 #include "net/Http.h"
 #include "net/Ping.h"
+#include "net/Update.h"
 #include "net/Host.h"
 #include "vpn/Tunnel.h"
 #include "vpn/Stats.h"
@@ -471,6 +472,16 @@ int main(int argc, char** argv) {
         // тот же снимок, что уходит в журнал при запуске: удобно спросить у человека,
         // не заставляя его искать файл журнала
         for (const std::string& line : env::describe(env::take())) printf("%s\n", line.c_str());
+        return 0;
+    }
+    if (argc >= 3 && std::string(argv[1]) == "--update") {
+        // тот же путь, что у программы: живой ответ github и строгий разбор выпуска
+        const update::Info info = update::check(argv[2], nullptr);
+        if (!info.found) {
+            printf("для %s обновления нет\n", argv[2]);
+            return 1;
+        }
+        printf("для %s есть %s\n%s\n", argv[2], info.version.c_str(), info.url.c_str());
         return 0;
     }
     if (argc >= 2 && std::string(argv[1]) == "--stoptest") {
