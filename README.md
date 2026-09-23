@@ -92,14 +92,14 @@ powershell -ExecutionPolicy Bypass -File tools\pack.ps1
 
 ```
 outputs\
-  Vinyl-1.10.0\
+  Vinyl-1.11.0\
     vinyl.exe
     uninstall.exe
     Как пользоваться.txt
     core\      sing-box.exe и wintun.dll
     geo\       списки российских сайтов и подсетей
     data\      сюда лягут настройки и логи
-  Vinyl-1.10.0.zip
+  Vinyl-1.11.0.zip
 ```
 
 Версия берётся из `kVersion` в `src/app/Install.h`, так что имя папки меняется вместе с ней.

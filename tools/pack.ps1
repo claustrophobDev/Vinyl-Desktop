@@ -40,8 +40,10 @@ function Resolve-RemovalDirectory([string]$Path) {
     # Resolve-Path нормализует .., но не раскрывает junction. Проверяем весь путь,
     # чтобы build-ссылка или ссылка в её родителе не уводила удаление из проекта.
     $ancestor = Get-Item -LiteralPath $target -Force
+    # Каталог определяем по атрибуту, а не по PSIsContainer: это свойство навешивает
+    # Get-Item, и у DirectoryInfo.Parent его уже нет — проверка срывалась на втором шаге.
     while ($ancestor.FullName.TrimEnd('\', '/') -ne $workspace) {
-        if (-not $ancestor.PSIsContainer -or $ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if (-not ($ancestor.Attributes -band [IO.FileAttributes]::Directory) -or $ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Нельзя рекурсивно удалять путь через ссылку: $($ancestor.FullName)"
         }
         $ancestor = $ancestor.Parent
@@ -244,10 +246,24 @@ if (-not $NoSign) {
 }
 
 # --- архив ---
+# Рядом кладём контрольную сумму: подпись самоподписанная и чужому компьютеру ничего
+# не доказывает, так что сверить хеш — единственный способ убедиться, что скачалось то.
 if (-not $NoZip) {
     $zip = "$out.zip"
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Compress-Archive -Path $out -DestinationPath $zip
+
+    $name = Split-Path $zip -Leaf
+    $sums = Join-Path "outputs" "SHA256SUMS.txt"
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
+    # Файл общий на выпуск: у ARM64 своя строка, поэтому запись про этот же архив
+    # заменяем, а чужие не трогаем.
+    $lines = @()
+    if (Test-Path -LiteralPath $sums) {
+        $lines = @(Get-Content -LiteralPath $sums | Where-Object { $_.Trim() -and $_ -notmatch [regex]::Escape($name) })
+    }
+    $lines += "$hash  $name"
+    Set-Content -LiteralPath $sums -Value ($lines | Sort-Object) -Encoding ascii
 }
 
 $size = (Get-ChildItem $out -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB
