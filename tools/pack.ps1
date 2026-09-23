@@ -257,10 +257,15 @@ if (-not $NoZip) {
     $sums = Join-Path "outputs" "SHA256SUMS.txt"
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
     # Файл общий на выпуск: у ARM64 своя строка, поэтому запись про этот же архив
-    # заменяем, а чужие не трогаем.
+    # заменяем, соседнюю архитектуру оставляем, а строки прошлых версий выкидываем —
+    # иначе к новому выпуску поедет хеш старого.
     $lines = @()
     if (Test-Path -LiteralPath $sums) {
-        $lines = @(Get-Content -LiteralPath $sums | Where-Object { $_.Trim() -and $_ -notmatch [regex]::Escape($name) })
+        # точное имя, а не префикс: иначе 1.11.1 совпала бы с 1.11.10
+        $current = '  Vinyl-' + [regex]::Escape($version) + '(-arm64)?\.zip$'
+        $lines = @(Get-Content -LiteralPath $sums | Where-Object {
+            $_ -match $current -and $_ -notmatch ('  ' + [regex]::Escape($name) + '$')
+        })
     }
     $lines += "$hash  $name"
     Set-Content -LiteralPath $sums -Value ($lines | Sort-Object) -Encoding ascii
