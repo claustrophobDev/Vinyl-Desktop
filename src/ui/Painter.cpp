@@ -1,6 +1,7 @@
 #include "ui/Painter.h"
 
 #include <dwrite_1.h>
+#include <wincodec.h>
 
 #include "core/Text.h"
 
@@ -69,9 +70,8 @@ D2D1_RECT_F intersect(D2D1_RECT_F a, D2D1_RECT_F b) {
 
 } // namespace
 
-bool Painter::create(HWND hwnd, UINT dpi) {
+bool Painter::prepare(UINT dpi) {
     discard();
-    hwnd_ = hwnd;
     float scale = (dpi ? dpi : 96) / 96.0f;
     bool fontsChanged = scale_ != scale || !fontsReady_;
     scale_ = scale;
@@ -83,7 +83,12 @@ bool Painter::create(HWND hwnd, UINT dpi) {
                                                reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf())))) {
         return false;
     }
+    return !fontsChanged || makeFonts();
+}
 
+bool Painter::create(HWND hwnd, UINT dpi) {
+    if (!prepare(dpi)) return false;
+    hwnd_ = hwnd;
     RECT rc;
     GetClientRect(hwnd, &rc);
     D2D1_SIZE_U px = D2D1::SizeU(rc.right - rc.left, rc.bottom - rc.top);
@@ -93,13 +98,26 @@ bool Painter::create(HWND hwnd, UINT dpi) {
             D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 D2D1::PixelFormat(), 96.f, 96.f),
             D2D1::HwndRenderTargetProperties(hwnd, px, D2D1_PRESENT_OPTIONS_NONE),
-            rt_.ReleaseAndGetAddressOf()))) {
+            windowTarget_.ReleaseAndGetAddressOf()))) {
         return false;
     }
+    rt_ = windowTarget_;
 
     // Геометрия и шрифты уже переведены в пиксели через dp().
-    if (FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), brush_.ReleaseAndGetAddressOf())) ||
-        (fontsChanged && !makeFonts())) {
+    if (FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), brush_.ReleaseAndGetAddressOf()))) {
+        discard();
+        return false;
+    }
+    return true;
+}
+
+bool Painter::createBitmap(IWICBitmap* bitmap, UINT dpi) {
+    if (!prepare(dpi) || !bitmap) return false;
+    if (FAILED(d2d_->CreateWicBitmapRenderTarget(bitmap,
+            D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f),
+            rt_.ReleaseAndGetAddressOf())) ||
+        FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), brush_.ReleaseAndGetAddressOf()))) {
         discard();
         return false;
     }
@@ -139,10 +157,11 @@ void Painter::discard() {
     layer_.Reset();
     brush_.Reset();
     rt_.Reset();
+    windowTarget_.Reset();
 }
 
 void Painter::resize(UINT width, UINT height) {
-    if (rt_ && width && height && FAILED(rt_->Resize(D2D1::SizeU(width, height)))) discard();
+    if (windowTarget_ && width && height && FAILED(windowTarget_->Resize(D2D1::SizeU(width, height)))) discard();
 }
 
 void Painter::setDpi(UINT dpi) {

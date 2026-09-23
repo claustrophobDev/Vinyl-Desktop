@@ -10,10 +10,12 @@
 #include <vector>
 
 #include "app/AppModel.h"
+#include "app/Env.h"
 #include "app/Processes.h"
 #include "ui/Actions.h"
 #include "ui/Painter.h"
 #include "ui/TextInput.h"
+#include "ui/Tray.h"
 #include "ui/Widgets.h"
 #include "ui/views/ConnectionsView.h"
 #include "ui/views/HomeView.h"
@@ -31,7 +33,7 @@ inline const int kTabCount = 5;
 enum class LogSource { Core = 0, App = 1 };
 
 // куда сейчас печатает пользователь
-enum class EditTarget { None, Add, Domain, AppSearch, ServerSearch };
+enum class EditTarget { None, Add, Domain, AppSearch, ServerSearch, CustomDns };
 
 // Окно: рамка, боковое меню, трей, поле ввода и разбор кликов.
 // Сами экраны рисуются отдельными классами из ui/views.
@@ -56,17 +58,20 @@ private:
 
     void onClick(int id);
     void toggleVpn();
-    void runVpn(bool connect);
+    void runVpn(bool connect, bool checked = false);
+    void finishPreflight();
+    void showDiagnostics();
     void applyVpnState();
     // ядро упало само или машина вернулась из сна: поднимаем туннель обратно
     void scheduleReconnect(unsigned delayMs);
     void cancelReconnect();
-    // поднимает глухой туннель, чтобы на время переподключения ничего не утекло
+    // переводит UI в восстановление при сохранённой WFP-сессии
     void blockTraffic();
     void refreshApps();
     // кого держит группа автовыбора: спрашиваем у ядра и переводим id в имя
     void refreshActiveServer();
     void pickApp();
+    void pickNetworkInterface();
     // перенос настроек файлом: диалоги винды, сама работа в модели
     void exportState();
     void importState();
@@ -86,11 +91,8 @@ private:
     // поиск применяется по мере набора, поэтому текст уезжает в фильтр сразу
     void syncSearch();
 
-    void addTray();
-    // всплывающая подсказка в трее: только когда окна не видно и только по делу
-    void trayNotify(const std::wstring& title, const std::wstring& text);
-    void removeTray();
-    void trayMenu();
+    tray::Menu trayMenuModel();
+    void onTrayCommand(const tray::Command& command);
     void updateTrayTip();
 
     // состояние берем из модели на изменение, а не каждый кадр
@@ -157,6 +159,12 @@ private:
 
     std::thread vpnWorker_;
     bool vpnBusy_ = false;
+    bool checkingConnection_ = false;
+    Transport checkedTransport_ = Transport::Tunnel;
+    std::string checkedInterface_;
+    // Рабочий поток заполняет результат отдельно: UI читает его только после join.
+    std::vector<env::Check> pendingChecks_;
+    std::vector<env::Check> connectionChecks_;
     Server connectedServer_;
     // человек хочет быть подключенным: пока это так, обрыв — повод переподключиться
     bool wantConnected_ = false;
@@ -164,9 +172,10 @@ private:
     bool wasRunning_ = false;
     // в правах отказали: на карточке ошибки показываем выход через системный прокси
     bool proxyHint_ = false;
-    // сейчас поднят глухой туннель: ядро работает, но наружу не выпускает
+    // между попытками восстановления; фильтры принадлежат Tunnel, а не ядру
     bool blocking_ = false;
     int reconnectTry_ = 0;
+    bool reconnectPending_ = false;
 
     VpnState vpn_ = VpnState::Stopped;
     std::wstring vpnError_;
@@ -179,6 +188,7 @@ private:
     std::wstring serverSearch_;
     std::wstring addDraft_;
     std::wstring domainDraft_;
+    std::wstring dnsDraft_;
 
     std::vector<processes::Item> apps_;
     std::thread appsWorker_;
@@ -192,9 +202,7 @@ private:
     std::wstring toast_;
     ULONGLONG toastUntil_ = 0;
 
-    bool trayAdded_ = false;
-    // что лежит в подменю трея: 0 — автовыбор, дальше лучшие серверы по пингу
-    std::vector<std::string> trayServers_;
+    tray::Icon tray_;
     bool tracking_ = false;
     // где стоял курсор на последней прокрутке: после нее под ним уже другая строка
     POINT wheelCursor_ = { -1, -1 };

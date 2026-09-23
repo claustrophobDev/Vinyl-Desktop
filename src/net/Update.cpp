@@ -1,6 +1,8 @@
 #include "net/Update.h"
 
-#include <vector>
+#include <windows.h>
+#include <array>
+#include <limits>
 
 #include "app/Log.h"
 #include "core/Json.h"
@@ -10,70 +12,77 @@
 namespace update {
 namespace {
 
-const char* kLatestUrl = "https://api.github.com/repos/claustrophobDev/Vinyl-Desktop/releases/latest";
-
-// "v2.3.0-beta" -> 2, 3, 0
-std::vector<int> parts(const std::string& version) {
-    std::string clean = text::trim(version);
+bool parts(const std::string& source, std::array<unsigned, 3>& out, bool requirePatch = false) {
+    std::string clean = text::trim(source);
     if (!clean.empty() && (clean.front() == 'v' || clean.front() == 'V')) clean.erase(clean.begin());
-    clean = text::before(clean, "-", clean);
-    clean = text::before(clean, "+", clean);
-
-    std::vector<int> out;
-    for (const std::string& piece : text::split(clean, '.')) {
-        const int value = text::toInt(text::trim(piece), -1);
-        if (value < 0) break;
-        out.push_back(value);
+    const auto pieces = text::split(clean, '.');
+    if (pieces.size() < (requirePatch ? 3u : 2u) || pieces.size() > 3) return false;
+    out = {};
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const auto& piece = pieces[i];
+        if (piece.empty() || (piece.size() > 1 && piece.front() == '0')) return false;
+        unsigned value = 0;
+        for (char c : piece) {
+            if (c < '0' || c > '9') return false;
+            const unsigned digit = static_cast<unsigned>(c - '0');
+            if (value > (std::numeric_limits<unsigned>::max() - digit) / 10) return false;
+            value = value * 10 + digit;
+        }
+        out[i] = value;
     }
-    return out;
+    return true;
 }
 
 } // namespace
 
 bool isNewer(const std::string& candidate, const std::string& current) {
-    const std::vector<int> left = parts(candidate);
-    const std::vector<int> right = parts(current);
-    if (left.empty()) return false;
+    std::array<unsigned, 3> left{}, right{};
+    return parts(candidate, left) && parts(current, right) && left > right;
+}
 
-    const size_t count = left.size() > right.size() ? left.size() : right.size();
-    for (size_t i = 0; i < count; i++) {
-        const int a = i < left.size() ? left[i] : 0;
-        const int b = i < right.size() ? right[i] : 0;
-        if (a != b) return a > b;
+Info parseRelease(const std::string& body, const std::string& currentVersion, Architecture architecture) {
+    try {
+        const Json root = Json::parse(body);
+        if (!root.is_object() || !root.contains("draft") || !root["draft"].is_boolean() ||
+            root["draft"].get<bool>() || !root.contains("prerelease") ||
+            !root["prerelease"].is_boolean() || root["prerelease"].get<bool>() ||
+            !root.contains("tag_name") || !root["tag_name"].is_string()) return {};
+        const std::string tag = root["tag_name"].get<std::string>();
+        std::array<unsigned, 3> numbers{};
+        if (tag != text::trim(tag) || !parts(tag, numbers, true) || !isNewer(tag, currentVersion)) return {};
+        const std::string version = std::to_string(numbers[0]) + "." + std::to_string(numbers[1]) + "." + std::to_string(numbers[2]);
+        const std::string archive = "Vinyl-" + version + (architecture == Architecture::Arm64 ? "-arm64.zip" : ".zip");
+        const std::string release = "https://github.com/" + std::string(kRepository) + "/releases/";
+        const std::string expected = release + "download/" + tag + "/" + archive;
+        if (!root.contains("assets") || !root["assets"].is_array()) return {};
+        for (const auto& asset : root["assets"]) {
+            if (!asset.is_object() || !asset.contains("name") || !asset["name"].is_string() ||
+                asset["name"].get<std::string>() != archive || !asset.contains("browser_download_url") ||
+                !asset["browser_download_url"].is_string() || asset["browser_download_url"].get<std::string>() != expected ||
+                !asset.contains("state") || !asset["state"].is_string() || asset["state"].get<std::string>() != "uploaded" ||
+                !asset.contains("size") || !asset["size"].is_number_integer() || asset["size"].get<int64_t>() <= 0) continue;
+            return {true, version, release + "tag/" + tag};
+        }
+    } catch (const std::exception&) {
+        // Неполный или неожиданный ответ не должен превращаться в предложение обновиться.
     }
-    return false;
+    return {};
 }
 
 Info check(const std::string& currentVersion, const std::atomic<bool>* cancel) {
-    Info info;
-    http::Response response = http::get(kLatestUrl, cancel, 10000);
+    const http::Response response = http::get(kLatestUrl, cancel, 10000);
     if (!response.ok) {
-        // гитхаб мог быть недоступен, это не повод шуметь на всю программу
         applog::line("проверка обновлений не удалась: " +
                      (response.error.empty() ? "код " + std::to_string(response.status) : response.error));
-        return info;
+        return {};
     }
-
-    try {
-        Json root = Json::parse(response.body);
-        if (!root.is_object()) return info;
-
-        auto tag = root.find("tag_name");
-        if (tag == root.end() || !tag->is_string()) return info;
-        const std::string version = tag->get<std::string>();
-        if (!isNewer(version, currentVersion)) return info;
-
-        auto page = root.find("html_url");
-        info.url = (page != root.end() && page->is_string()) ? page->get<std::string>() : std::string();
-        // на странице релиза есть и архив, и описание — этого достаточно
-        info.version = text::trim(version);
-        if (!info.version.empty() && info.version.front() == 'v') info.version.erase(info.version.begin());
-        info.found = !info.version.empty();
-        if (info.found) applog::line("вышла версия " + info.version);
-    } catch (const std::exception&) {
-        // формат ответа поменялся или пришел мусор, живем дальше на своей версии
-        return Info();
-    }
+    // На ARM Windows даже эмулируемому x64-клиенту нужен родной архив с ARM-драйвером.
+    SYSTEM_INFO system{};
+    GetNativeSystemInfo(&system);
+    const auto architecture = system.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64
+        ? Architecture::Arm64 : Architecture::X64;
+    Info info = parseRelease(response.body, currentVersion, architecture);
+    if (info.found) applog::line("вышла версия " + info.version);
     return info;
 }
 

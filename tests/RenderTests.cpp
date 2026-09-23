@@ -1,6 +1,10 @@
 #include <windows.h>
+#include <wincodec.h>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+
+#include "core/Flags.h"
 
 #include "ui/Painter.h"
 #include "ui/Widgets.h"
@@ -15,10 +19,136 @@ int failed = 0;
 void check(bool ok, const char* message) {
     if (!ok) { ++failed; std::printf("FAIL: %s\n", message); }
 }
+
+bool writeBitmapPng(IWICImagingFactory* wic, IWICBitmap* bitmap, const std::filesystem::path& path) {
+    UINT width = 0, height = 0;
+    HRESULT hr = bitmap->GetSize(&width, &height);
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    if (SUCCEEDED(hr)) hr = wic->CreateStream(&stream);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+    if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+    if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
+    if (SUCCEEDED(hr)) hr = frame->SetResolution(96., 96.);
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+    if (SUCCEEDED(hr)) hr = wic->CreateFormatConverter(&converter);
+    if (SUCCEEDED(hr)) hr = converter->Initialize(bitmap, format, WICBitmapDitherTypeNone,
+                                                 nullptr, 0., WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr)) hr = frame->WriteSource(converter.Get(), nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (FAILED(hr)) std::printf("PNG export failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+    return SUCCEEDED(hr);
+}
+bool demoScreenshots(const std::filesystem::path& directory) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) return false;
+    constexpr UINT width = 1120, height = 820;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+        FAILED(wic->CreateBitmap(width, height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap))) return false;
+    Painter p;
+    if (!p.createBitmap(bitmap.Get(), 96)) return false;
+    Ui ui;
+    ui.p = &p;
+
+    // Данные существуют только в памяти. Подписки, настройки, процессы и сеть
+    // пользователя не читаем; никакое ядро ради демонстрации не запускаем.
+    AppState app;
+    Subscription subscription;
+    subscription.id = "demo-subscription";
+    subscription.name = "Демонстрационная подписка";
+    subscription.url = "https://subscription.example.invalid/demo";
+    subscription.downloadBytes = 12ll * 1024 * 1024 * 1024;
+    subscription.totalBytes = 100ll * 1024 * 1024 * 1024;
+    app.subscriptions.push_back(subscription);
+    const char* names[] = { "Amsterdam", "Frankfurt", "Helsinki", "Tokyo" };
+    const char* countries[] = { "NL", "DE", "FI", "JP" };
+    std::map<std::string, int> pings;
+    for (int i = 0; i < 4; ++i) {
+        Server server;
+        server.id = "demo-" + std::to_string(i);
+        server.name = names[i];
+        server.host = "server" + std::to_string(i) + ".example.invalid";
+        server.port = 443;
+        server.flag = Flags::flagOf(countries[i]);
+        server.subscriptionId = subscription.id;
+        app.servers.push_back(server);
+        pings[server.id] = 32 + i * 18;
+    }
+    app.selectedId = app.servers.front().id;
+    app.favorites.insert(app.selectedId);
+    app.routing.directDomains = { "example.org", "docs.example.org" };
+    app.routing.directRuSites = true;
+    std::set<std::string> refreshing;
+    std::vector<processes::Item> apps;
+    std::vector<std::wstring> logs = { L"12:00:00  Демонстрационные данные. Подключение не запускалось." };
+    std::wstring empty;
+    std::wstring where = L"192.0.2.10 · Нидерланды (пример)";
+    TrafficStats stats;
+    std::vector<LiveConnection> live;
+    for (int i = 0; i < 5; ++i) {
+        LiveConnection connection;
+        connection.host = "demo" + std::to_string(i) + ".example.org";
+        connection.process = i % 2 ? "telegram.exe" : "firefox.exe";
+        connection.outbound = i % 2 ? "direct" : "proxy";
+        connection.rule = i % 2 ? "rule_set" : "final";
+        connection.download = (6ll - i) * 1024 * 1024;
+        connection.upload = (6ll - i) * 256 * 1024;
+        live.push_back(connection);
+    }
+    D2D1_RECT_F edit{};
+    w::FieldEdit editState;
+    ViewContext context{p, ui, app, pings, refreshing, apps, logs, empty, empty, empty, empty, where, empty, stats, live,
+                        &app.servers.front(), &edit, VpnState::Running,
+                        false, false, false, false, 0, false, false, false, ActNone, empty, editState,
+                        0.f, 127.f, 0.45f, 0.f, false};
+    HomeView home;
+    ServersView servers;
+    RoutesView routes;
+    SettingsView settings;
+    ConnectionsView traffic;
+    const wchar_t* files[] = { L"home.png", L"servers.png", L"routes.png", L"settings.png", L"traffic.png" };
+    const auto viewport = D2D1::RectF(28.f, 24.f, width - 28.f, height - 56.f);
+    for (int page = 0; page < 5; ++page) {
+        ui.reset();
+        p.begin(theme::background);
+        switch (page) {
+        case 0: home.draw(context, viewport); break;
+        case 1: servers.draw(context, viewport); break;
+        case 2: routes.draw(context, viewport); break;
+        case 3: settings.draw(context, viewport); break;
+        case 4: traffic.draw(context, viewport); break;
+        }
+        p.text(L"Демонстрационные данные · реальное подключение не запускалось", Font::LabelMedium,
+               D2D1::RectF(28.f, height - 40.f, width - 28.f, height - 12.f), theme::textMuted,
+               Align::Right, VAlign::Middle);
+        if (!p.end() || !writeBitmapPng(wic.Get(), bitmap.Get(), directory / files[page])) return false;
+    }
+    return true;
+}
 }
 
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 1 && (argc != 3 || wcscmp(argv[1], L"--screenshots") != 0)) {
+        std::printf("Usage: vinyl_render_tests [--screenshots <directory>]\n");
+        return 2;
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (argc == 3) {
+        const bool exported = demoScreenshots(argv[2]);
+        CoUninitialize();
+        std::printf("Demo screenshots: %s\n", exported ? "5 PNG files exported" : "export failed");
+        return exported ? 0 : 1;
+    }
     HWND window = CreateWindowExW(0, L"STATIC", L"Vinyl render test", WS_POPUP, 0, 0, 900, 640,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) return 1;
@@ -139,6 +269,64 @@ int main() {
         check(p.end(), "empty home renders");
         for (const auto& zone : ui.zones) check(zone.id != ActConnect, "empty home cannot attempt connection");
 
+        // Проверка в фоне блокирует повторный старт; объяснения доступны и при предупреждении,
+        // и при ошибке. При DPI 200% используем тот же логический размер окна.
+        for (UINT dpi : {96u, 144u, 192u}) {
+            p.setDpi(dpi);
+            const auto viewport = D2D1::RectF(p.dp(20.f), p.dp(20.f), p.dp(740.f), p.dp(630.f));
+            SetWindowPos(window, nullptr, 0, 0, (int)p.dp(900.f), (int)p.dp(640.f), SWP_NOMOVE | SWP_NOZORDER);
+            p.resize((UINT)p.dp(900.f), (UINT)p.dp(640.f));
+            context.server = &app.servers.front();
+            context.connectionCheckCount = 6;
+            for (bool proxy : {false, true}) {
+                context.vpn = VpnState::Error;
+                context.proxyHint = proxy;
+                empty = L"Не найден драйвер туннеля";
+                ui.reset();
+                p.begin(theme::background);
+                home.draw(context, viewport);
+                check(p.end(), "preflight failure renders at each DPI");
+                bool diagnostics = false, proxyAction = false;
+                for (const auto& zone : ui.zones) {
+                    check(zone.rect.left >= viewport.left && zone.rect.right <= viewport.right &&
+                          zone.rect.top >= viewport.top && zone.rect.bottom <= viewport.bottom,
+                          "diagnostic actions stay within viewport at each DPI");
+                    diagnostics |= zone.id == ActDiagnostics;
+                    proxyAction |= zone.id == ActUseProxyMode;
+                }
+                check(diagnostics, "failure exposes full diagnostic explanation");
+                check(proxyAction == proxy, "proxy fallback only appears when offered");
+            }
+            empty.clear();
+            context.proxyHint = false;
+            context.vpn = VpnState::Running;
+            context.checkingConnection = true;
+            ui.reset();
+            p.begin(theme::background);
+            home.draw(context, viewport);
+            check(p.end(), "preflight preserves an existing connection while checking");
+            for (const auto& zone : ui.zones)
+                check(zone.id != ActConnect, "preflight cannot start a second connection");
+            context.checkingConnection = false;
+        }
+        context.connectionCheckCount = 0;
+        context.canStopRecovery = true;
+        context.server = nullptr;
+        context.vpn = VpnState::Starting;
+        ui.reset();
+        p.begin(theme::background);
+        home.draw(context, D2D1::RectF(p.dp(20.f), p.dp(20.f), p.dp(740.f), p.dp(630.f)));
+        check(p.end(), "guard waiting for reconnect can render a stop action");
+        bool canStop = false;
+        for (const auto& zone : ui.zones) canStop |= zone.id == ActConnect;
+        check(canStop, "user can release protective tunnel between reconnect attempts");
+        context.canStopRecovery = false;
+        context.vpn = VpnState::Stopped;
+        context.server = nullptr;
+        p.setDpi(96);
+        SetWindowPos(window, nullptr, 0, 0, 900, 640, SWP_NOMOVE | SWP_NOZORDER);
+        p.resize(900, 640);
+
         RoutesView routes;
         SettingsView settings;
         for (float scroll : {0.f, 300.f, 600.f}) {
@@ -156,6 +344,23 @@ int main() {
             }
         }
         // Экран трафика: пустое состояние и длинный список живых соединений
+        app.settings.dns = RemoteDns::Custom;
+        app.settings.customDnsUrl = "https://resolver.example:8443/profile-with-a-long-name/dns-query";
+        context.editAction = ActCustomDnsField;
+        for (float scroll : {300.f, 430.f, 600.f}) {
+            context.scroll = scroll;
+            ui.reset();
+            p.begin(theme::background);
+            settings.draw(context, compact);
+            check(p.end(), "custom DoH editor renders at different scroll positions");
+            for (const auto& zone : ui.zones) {
+                check(zone.rect.top >= compact.top + p.dp(62.f) && zone.rect.bottom <= compact.bottom,
+                      "custom DNS controls do not escape settings clipping");
+            }
+        }
+        app.settings.dns = RemoteDns::Cloudflare;
+        context.editAction = ActNone;
+
         ConnectionsView traffic;
         context.scroll = 0.f;
         context.vpn = VpnState::Stopped;

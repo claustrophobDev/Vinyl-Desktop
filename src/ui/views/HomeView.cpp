@@ -42,10 +42,19 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
     Painter& p = c.p;
     sample(c);
     const bool active = c.vpn == VpnState::Running;
-    const bool busy = c.vpn == VpnState::Starting || c.vpn == VpnState::Stopping;
+    const bool busy = c.checkingConnection ||
+        (!c.canStopRecovery && (c.vpn == VpnState::Starting || c.vpn == VpnState::Stopping));
     const bool error = c.vpn == VpnState::Error;
     w::screenHeader(c.ui, D2D1::RectF(area.left, area.top, area.right, area.top + p.dp(52.f)),
                     L"Соединение", L"Ваше личное пространство в сети");
+    if (c.connectionCheckCount || error || !c.vpnError.empty()) {
+        const std::wstring label = c.connectionCheckCount
+            ? L"Диагностика · " + std::to_wstring(c.connectionCheckCount) : L"Диагностика";
+        const float buttonWidth = w::buttonWidth(p, label, nullptr, p.dp(36.f));
+        w::secondaryButton(c.ui, D2D1::RectF(area.right - buttonWidth, area.top + p.dp(8.f),
+                                           area.right, area.top + p.dp(44.f)),
+                           label, nullptr, ActDiagnostics);
+    }
     const float gap = p.dp(14.f);
     const auto server = D2D1::RectF(area.left, area.bottom - p.dp(82.f), area.right, area.bottom);
     const auto metrics = D2D1::RectF(area.left, server.top - gap - p.dp(104.f), area.right, server.top - gap);
@@ -63,7 +72,7 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
     p.glow(center, radius * 1.65f, theme::accentCool, 0.20f + c.glow * 0.12f);
     p.glow(D2D1::Point2F(center.x + radius * .5f, center.y + radius * .2f), radius, theme::accent, 0.12f);
     drawDisc(c, center, radius);
-    const int connectAction = c.server ? ActConnect : ActServerCard;
+    const int connectAction = c.server || c.canStopRecovery ? ActConnect : ActServerCard;
     if (!busy) c.ui.zone(D2D1::RectF(center.x - radius, center.y - radius * .85f,
                                      center.x + radius, center.y + radius * .85f), connectAction);
 
@@ -78,16 +87,17 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
            D2D1::RectF(left - p.dp(2.f), top + p.dp(82.f), right, top + p.dp(145.f)),
            active ? theme::accent : theme::textSecond);
 
-    std::wstring hint = active ? L"Сеанс " + fmt::duration(c.stats.uptime()) : busy ? L"Настраиваем защищённый туннель" :
+    std::wstring hint = c.checkingConnection ? L"Проверяем условия подключения…" :
+                        active ? L"Сеанс " + fmt::duration(c.stats.uptime()) : busy ? L"Запускаем подключение…" :
                         error ? L"Проверьте сервер и попробуйте ещё раз" : c.server ? L"Один клик — и вы на связи." : L"Начните с подписки или ключа доступа.";
     p.text(hint, Font::BodyLarge, D2D1::RectF(left, top + p.dp(158.f), right, top + p.dp(184.f)), theme::textSecond);
     const float buttonWidth = std::min(p.dp(236.f), right - left - p.dp(8.f));
     const auto button = D2D1::RectF(left, top + p.dp(205.f), left + buttonWidth, top + p.dp(257.f));
-    w::primaryButton(c.ui, button, busy ? L"Подождите…" : active ? L"Отключиться" : c.server ? L"Подключиться" : L"Добавить сервер",
-                     c.server ? glyph::power : glyph::add, connectAction, !busy);
+    w::primaryButton(c.ui, button, busy ? L"Подождите…" : active || c.canStopRecovery ? L"Отключиться" : c.server ? L"Подключиться" : L"Добавить сервер",
+                     c.server || c.canStopRecovery ? glyph::power : glyph::add, connectAction, !busy);
     const auto dot = D2D1::Point2F(left + p.dp(3.f), top + p.dp(278.f));
     p.circle(dot, p.dp(3.f), statusColor(c.vpn));
-    p.text(statusText(c.vpn), Font::LabelMedium,
+    p.text(c.checkingConnection ? L"Проверка перед подключением" : statusText(c.vpn), Font::LabelMedium,
            D2D1::RectF(left + p.dp(14.f), dot.y - p.dp(10.f), right, dot.y + p.dp(10.f)),
            statusColor(c.vpn), Align::Left, VAlign::Middle);
 
@@ -137,11 +147,11 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
         p.text(L"Переподключить  →", Font::LabelLarge, D2D1::RectF(server.right - p.dp(182.f), server.top, server.right - p.dp(24.f), server.bottom),
                theme::accent, Align::Right, VAlign::Middle);
     } else if (error && !c.vpnError.empty()) {
-        // Отказ в правах — не тупик: рядом кнопка, которая включает режим без них.
-        const float proxyButton = w::buttonWidth(p, L"Без прав", glyph::shield, p.dp(44.f));
+        // Сюда попадают и ограничения драйвера: название объясняет сам способ подключения.
+        const float proxyButton = w::buttonWidth(p, L"Режим прокси", glyph::shield, p.dp(44.f));
         const float textRight = c.proxyHint ? server.right - p.dp(40.f) - proxyButton : server.right - p.dp(24.f);
         if (c.proxyHint) w::card(c.ui, server);
-        else w::cardButton(c.ui, server, ActServerCard);
+        else w::cardButton(c.ui, server, ActDiagnostics);
         p.text(L"Не удалось подключиться", Font::TitleMedium,
                D2D1::RectF(server.left + p.dp(24.f), server.top + p.dp(15.f), textRight, server.top + p.dp(38.f)), theme::danger);
         p.text(c.vpnError, Font::BodyMedium,
@@ -150,7 +160,7 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
             const float cy = (server.top + server.bottom) * .5f;
             w::primaryButton(c.ui, D2D1::RectF(server.right - p.dp(24.f) - proxyButton, cy - p.dp(22.f),
                                                server.right - p.dp(24.f), cy + p.dp(22.f)),
-                             L"Без прав", glyph::shield, ActUseProxyMode);
+                             L"Режим прокси", glyph::shield, ActUseProxyMode);
         }
     } else drawServerCard(c, server);
     return 0.f;

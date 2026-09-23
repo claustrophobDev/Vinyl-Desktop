@@ -10,8 +10,10 @@
 
 #include "app/Elevation.h"
 #include "app/Log.h"
+#include "app/Paths.h"
 #include "app/Processes.h"
 #include "core/Text.h"
+#include "vpn/SystemProxy.h"
 
 #pragma comment(lib, "iphlpapi.lib")
 
@@ -168,6 +170,7 @@ void readAdapters(Snapshot& out) {
     for (const IP_ADAPTER_ADDRESSES* item = list; item != nullptr; item = item->Next) {
         Adapter adapter;
         adapter.name = item->Description != nullptr ? item->Description : L"";
+        adapter.alias = item->FriendlyName != nullptr ? item->FriendlyName : L"";
         adapter.link = classify(adapter.name, item->IfType);
         adapter.up = item->OperStatus == IfOperStatusUp;
         adapter.metric = (unsigned)item->Ipv4Metric;
@@ -333,6 +336,94 @@ Snapshot take() {
     readProxy(out);
     readNeighbours(out);
     return out;
+}
+
+std::vector<Check> preflight(const Snapshot& snapshot, bool tunnelMode,
+                             bool corePresent, bool wintunPresent, const std::wstring& selectedInterface) {
+    std::vector<Check> out;
+    if (!selectedInterface.empty()) {
+        const auto chosen = std::find_if(snapshot.adapters.begin(), snapshot.adapters.end(), [&](const Adapter& adapter) {
+            return adapter.alias == selectedInterface;
+        });
+        if (chosen == snapshot.adapters.end() || !chosen->up) {
+            out.push_back({ "interface_unavailable", Severity::Error, Action::None,
+                L"Выбранный сетевой интерфейс недоступен",
+                L"Подключите выбранный адаптер или откройте настройки и верните автоматический выбор. "
+                L"Vinyl не заменяет явно выбранный интерфейс другим без вашего решения." });
+        } else if (selectedInterface.rfind(L"Vinyl-", 0) == 0) {
+            out.push_back({ "interface_is_vinyl", Severity::Error, Action::None,
+                L"Нельзя использовать собственный туннель для выхода в сеть",
+                L"Выберите Wi-Fi, Ethernet или автоматический выбор в настройках подключения." });
+        }
+    }
+    if (!corePresent) {
+        out.push_back({ "core_missing", Severity::Error, Action::None,
+            L"Не найдено ядро подключения",
+            L"В папке core отсутствует sing-box.exe. Распакуйте полный архив Vinyl заново. "
+            L"Если файл снова пропадёт, проверьте карантин антивируса." });
+    }
+
+    const Action fallback = corePresent ? Action::UseProxy : Action::None;
+    if (tunnelMode && !wintunPresent) {
+        out.push_back({ "wintun_missing", Severity::Error, fallback,
+            L"Не найден драйвер туннеля",
+            L"В папке core отсутствует wintun.dll. Распакуйте полный архив Vinyl заново "
+            L"или используйте режим «Прокси», которому этот файл не нужен." });
+    }
+    if (tunnelMode && snapshot.emulated && text::lowerW(snapshot.arch) == L"arm64") {
+        out.push_back({ "tunnel_emulated", Severity::Error, fallback,
+            L"Туннель недоступен в эмуляции ARM64",
+            L"Эта сборка Vinyl работает через эмуляцию x64. Для неё туннель на ARM64 "
+            L"не поддерживается. Используйте режим «Прокси»." });
+    }
+
+    // Запущенный клиент ещё не означает конфликт маршрутов. Не останавливаем его
+    // и не запрещаем подключаться: корпоративный VPN может быть нужен для сети.
+    if (!snapshot.rivals.empty()) {
+        out.push_back({ "vpn_running", Severity::Warning, Action::None,
+            L"Запущен другой VPN-клиент",
+            L"Другой клиент может менять маршруты или настройки прокси. "
+            L"Если подключение не заработает, проверьте, нужен ли он сейчас." });
+    }
+    const bool activeTunnel = std::any_of(snapshot.adapters.begin(), snapshot.adapters.end(),
+        [](const Adapter& adapter) { return adapter.up && adapter.link == Link::Tunnel; });
+    if (activeTunnel) {
+        // sing-tun бывает и нашим: при переподключении снимок может увидеть старый
+        // адаптер. Его имя не доказывает наличие другого VPN.
+        out.push_back({ "tunnel_active", Severity::Warning, Action::None,
+            L"В системе активен туннель",
+            L"Это может быть другой VPN или предыдущее подключение Vinyl. "
+            L"Если связь не появится, проверьте, нет ли другого активного подключения." });
+    }
+    // Пустой снимок бывает при ошибке системного запроса. Не выдаём отсутствие
+    // данных за отсутствие интернета; сеть только с IPv6 тоже не блокируем.
+    if (!snapshot.ipv4 && (snapshot.ipv6 || !snapshot.adapters.empty())) {
+        out.push_back({ "ipv4_unavailable", Severity::Warning, Action::None,
+            L"Не найден адрес IPv4",
+            snapshot.ipv6
+                ? L"Обнаружена сеть IPv6. Серверы, доступные только по IPv4, могут не отвечать; "
+                  L"подключение всё равно можно попробовать."
+                : L"Сетевой адаптер пока не получил подходящий адрес IPv4. Проверьте Wi-Fi или кабель. "
+                  L"Состояние сети могло измениться после проверки." });
+    }
+    if (!tunnelMode && snapshot.systemProxy && !snapshot.systemProxyServer.empty() &&
+        !sysproxy::ours(snapshot.systemProxyServer)) {
+        out.push_back({ "system_proxy", Severity::Warning, Action::None,
+            L"В Windows уже настроен прокси",
+            L"Режим «Прокси» временно заменит текущую настройку. "
+            L"Если этот прокси нужен для доступа к сети, подключение может не заработать." });
+    }
+    return out;
+}
+
+std::vector<Check> checkConnection(bool tunnelMode, const std::wstring& selectedInterface) {
+    const Snapshot snapshot = take();
+    const auto filePresent = [](const std::wstring& path) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    return preflight(snapshot, tunnelMode, filePresent(paths::coreExe()),
+                     filePresent(paths::coreDir() + L"\\wintun.dll"), selectedInterface);
 }
 
 std::vector<std::string> describe(const Snapshot& snapshot) {

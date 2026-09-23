@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "ui/Format.h"
 #include "vpn/SystemProxy.h"
 #include "ui/TextInput.h"
+#include "ui/Tray.h"
 
 namespace {
 
@@ -62,6 +64,106 @@ void equal(const std::wstring& got, const std::wstring& want, const char* what, 
 #define EQ(got, want) equal((got), (want), #got, __LINE__)
 
 // --- строки ---
+
+void testCustomDns() {
+    group("свой DNS-over-HTTPS");
+    HttpsEndpoint endpoint;
+    CHECK(HttpsEndpoint::parse(" HTTPS://DNS.Example:8443/profile%2Fid ", endpoint));
+    EQ(endpoint.host, "dns.example");
+    EQ(endpoint.port, 8443);
+    EQ(endpoint.path, "/profile%2Fid");
+    EQ(endpoint.url, "https://dns.example:8443/profile%2Fid");
+    CHECK(!endpoint.ipLiteral);
+    CHECK(HttpsEndpoint::parse("https://1.1.1.1", endpoint));
+    EQ(endpoint.path, "/dns-query");
+    CHECK(endpoint.ipLiteral);
+    CHECK(HttpsEndpoint::parse("https://[2606:4700:4700::1111]:443/dns-query", endpoint));
+    EQ(endpoint.host, "2606:4700:4700::1111");
+    EQ(endpoint.url, "https://[2606:4700:4700::1111]/dns-query");
+    for (const std::string& invalid : {"", "http://dns.example/query", "https://", "https://user:pass@dns.example/",
+        "https://dns.example/#fragment", "https://dns.example/query?key=1", "https://dns.example:0/",
+        "https://dns.example:65536/", "https://dns.example:bad/", "https://dns.example:/",
+        "https://dns.example\\query", "https://dns.example/\r\nfoo", "https://dns.example/%GG",
+        "https://.example/", "https://dns..example/", "https://-dns.example/", "https://256.1.1.1/",
+        "https://[::1:::2]/", "https://[1:2:3]/", "https://[::gg]/", "https://[::1]evil/",
+        "https://[:1::2]/", "https://[1::2:]/"}) {
+        const auto old = endpoint.url;
+        CHECK(!HttpsEndpoint::parse(invalid, endpoint));
+        EQ(endpoint.url, old);
+    }
+    const Proxy proxy = LinkParser::toProxy("trojan://password@example.com:443");
+    Settings custom;
+    custom.dns = RemoteDns::Custom;
+    custom.customDnsUrl = "https://resolver.example:8443/profile";
+    const auto config = Json::parse(SingBoxConfig::build(proxy, Routing{}, custom));
+    const auto& remote = config["dns"]["servers"][0];
+    EQ(remote["server"].get<std::string>(), "resolver.example");
+    EQ(remote["server_port"].get<int>(), 8443);
+    EQ(remote["path"].get<std::string>(), "/profile");
+    EQ(remote["detour"].get<std::string>(), "proxy");
+    EQ(remote["domain_resolver"].get<std::string>(), "dns-local");
+    AppState state;
+    state.settings = custom;
+    const auto back = Storage::fromJson(Storage::toJson(state));
+    CHECK(back.settings.dns == RemoteDns::Custom);
+    EQ(back.settings.customDnsUrl, custom.customDnsUrl);
+    CHECK(Storage::fromJson(R"({"settings":{"dns":"GOOGLE"}})").settings.customDnsUrl.empty());
+    custom.customDnsUrl = "http://resolver.example/";
+    bool refused = false;
+    try { SingBoxConfig::build(proxy, Routing{}, custom); }
+    catch (const LinkError&) { refused = true; }
+    CHECK(refused);
+}
+
+void testInterfaceAndGuardConfig() {
+    group("сетевой интерфейс и DNS защиты");
+    const Proxy proxy = LinkParser::toProxy("trojan://password@example.com:443");
+    AppState state;
+    state.settings.outboundInterface = "vEthernet (External)";
+    SingBoxConfig::Ports runtime;
+    runtime.tunName = "Vinyl-test";
+    auto config = Json::parse(SingBoxConfig::build(proxy, Routing{}, state.settings, runtime));
+    CHECK(!config["route"].contains("auto_detect_interface"));
+    EQ(config["route"]["default_interface"].get<std::string>(), state.settings.outboundInterface);
+    EQ(config["inbounds"][0]["interface_name"].get<std::string>(), "Vinyl-test");
+    EQ(Storage::fromJson(Storage::toJson(state)).settings.outboundInterface, state.settings.outboundInterface);
+    CHECK(Storage::fromJson(R"({"settings":{}})").settings.outboundInterface.empty());
+    state.settings.outboundInterface.clear();
+    state.settings.killSwitch = true;
+    state.settings.dns = RemoteDns::Quad9;
+    config = Json::parse(SingBoxConfig::build(proxy, Routing{}, state.settings));
+    CHECK(config["route"]["auto_detect_interface"].get<bool>());
+    CHECK(!config["route"].contains("default_interface"));
+    EQ(config["dns"]["servers"][1]["type"].get<std::string>(), "https");
+    EQ(config["dns"]["servers"][1]["server"].get<std::string>(), "9.9.9.9");
+    EQ(config["dns"]["servers"][1]["detour"].get<std::string>(), "direct");
+    state.settings.dns = RemoteDns::Custom;
+    state.settings.customDnsUrl = "https://resolver.example/query";
+    config = Json::parse(SingBoxConfig::build(proxy, Routing{}, state.settings));
+    EQ(config["dns"]["servers"][1]["server"].get<std::string>(), "1.1.1.1");
+    state.settings.transport = Transport::Proxy;
+    config = Json::parse(SingBoxConfig::build(proxy, Routing{}, state.settings));
+    EQ(config["dns"]["servers"][1]["type"].get<std::string>(), "local");
+
+    env::Snapshot snapshot;
+    snapshot.ipv4 = true;
+    env::Adapter adapter;
+    adapter.name = L"Hyper-V Virtual Ethernet Adapter";
+    adapter.alias = L"vEthernet (External)";
+    adapter.link = env::Link::Virtual;
+    adapter.up = true;
+    snapshot.adapters.push_back(adapter);
+    CHECK(env::preflight(snapshot, true, true, true, adapter.alias).empty());
+    snapshot.adapters[0].up = false;
+    auto checks = env::preflight(snapshot, true, true, true, adapter.alias);
+    CHECK(checks.front().code == "interface_unavailable" && checks.front().severity == env::Severity::Error);
+    snapshot.adapters[0].up = true;
+    checks = env::preflight(snapshot, true, true, true, L"Wi-Fi");
+    CHECK(checks.front().code == "interface_unavailable");
+    snapshot.adapters[0].alias = L"Vinyl-123";
+    checks = env::preflight(snapshot, true, true, true, L"Vinyl-123");
+    CHECK(checks.front().code == "interface_is_vinyl");
+}
 
 void testText() {
     group("строки");
@@ -548,12 +650,12 @@ void testConfig() {
     CHECK(bareConfig["experimental"].find("cache_file") == bareConfig["experimental"].end());
 
     // режим без прав администратора: вместо адаптера обычный локальный прокси,
-    // адрес которого ядро само прописывает в настройки винды
+    // Windows переключает Vinyl только после подтверждённой готовности ядра
     Settings proxyMode;
     proxyMode.transport = Transport::Proxy;
     Json proxyConfig = Json::parse(SingBoxConfig::build(proxy, all, proxyMode));
     EQ(proxyConfig["inbounds"][0]["type"].get<std::string>(), "mixed");
-    CHECK(proxyConfig["inbounds"][0]["set_system_proxy"].get<bool>());
+    CHECK(!proxyConfig["inbounds"][0]["set_system_proxy"].get<bool>());
     EQ(proxyConfig["inbounds"][0]["listen"].get<std::string>(), "127.0.0.1");
     EQ((long long)proxyConfig["inbounds"][0]["listen_port"].get<int>(), SingBoxConfig::kProxyPort);
     // маршруты от режима не зависят, иначе в прокси пропал бы обход рф-сайтов
@@ -563,6 +665,9 @@ void testConfig() {
     Json proxyBlocking = Json::parse(SingBoxConfig::buildBlocking(proxyMode));
     EQ(proxyBlocking["inbounds"][0]["type"].get<std::string>(), "mixed");
     EQ(proxyBlocking["route"]["rules"][0]["action"].get<std::string>(), "reject");
+    CHECK(!proxyBlocking["inbounds"][0]["set_system_proxy"].get<bool>());
+    EQ(proxyBlocking["experimental"]["clash_api"]["external_controller"].get<std::string>(),
+       "127.0.0.1:" + std::to_string(SingBoxConfig::kClashApiPort));
 
     // режим переживает перезапуск вместе с остальными настройками
     AppState withProxy;
@@ -840,6 +945,43 @@ void testUpdate() {
     CHECK(!update::isNewer("2.2.0-beta", "2.2.0"));
     CHECK(!update::isNewer("", "2.2.0"));
     CHECK(!update::isNewer("никакая", "2.2.0"));
+    for (const auto* invalid : {"3.0.0-beta", "3.0.0junk", "3.0.0.1", "03.0.0", "3..0", "3.0.", "3", "42949672960.0.0", "3.0.0+meta"})
+        CHECK(!update::isNewer(invalid, "2.2.0"));
+    CHECK(!update::isNewer("3.0.0", "broken"));
+
+    const std::string base = "https://github.com/claustrophobDev/Vinyl-Releases/releases/";
+    Json release = {{"tag_name", "v1.11.0"}, {"draft", false}, {"prerelease", false},
+        {"html_url", "file:///unexpected.exe"}, {"assets", Json::array({
+            {{"name", "Vinyl-1.11.0.zip"}, {"browser_download_url", base + "download/v1.11.0/Vinyl-1.11.0.zip"}, {"size", 1024}, {"state", "uploaded"}}
+        })}};
+    const auto parse = [&](const Json& payload, update::Architecture arch = update::Architecture::X64) {
+        return update::parseRelease(payload.dump(), "1.10.0", arch);
+    };
+    const auto result = parse(release);
+    CHECK(result.found && result.version == "1.11.0");
+    CHECK(result.url == base + "tag/v1.11.0");
+    CHECK(!parse(release, update::Architecture::Arm64).found);
+    release["assets"].push_back({{"name", "Vinyl-1.11.0-arm64.zip"},
+        {"browser_download_url", base + "download/v1.11.0/Vinyl-1.11.0-arm64.zip"}, {"size", 512}, {"state", "uploaded"}});
+    CHECK(parse(release, update::Architecture::Arm64).found);
+    CHECK(!update::parseRelease(release.dump(), "1.11.0", update::Architecture::X64).found);
+    for (const auto* flag : {"draft", "prerelease"}) {
+        Json bad = release; bad[flag] = true; CHECK(!parse(bad).found);
+        bad[flag] = "false"; CHECK(!parse(bad).found);
+        bad.erase(flag); CHECK(!parse(bad).found);
+    }
+    for (const auto* tag : {"v3.0.0-beta", "v3.0.0/trap", " v1.11.0", "v1.11", "v01.11.0"}) {
+        Json bad = release; bad["tag_name"] = tag; CHECK(!parse(bad).found);
+    }
+    for (const auto* url : {"file:///archive.zip", "https://evil.example/Vinyl-1.11.0.zip", "http://github.com/claustrophobDev/Vinyl-Releases/releases/download/v1.11.0/Vinyl-1.11.0.zip"}) {
+        Json bad = release; bad["assets"][0]["browser_download_url"] = url; CHECK(!parse(bad).found);
+    }
+    for (const auto& size : {Json(0), Json(-1), Json("1024"), Json(1.5)}) {
+        Json bad = release; bad["assets"][0]["size"] = size; CHECK(!parse(bad).found);
+    }
+    Json incomplete = release; incomplete["assets"][0]["state"] = "new"; CHECK(!parse(incomplete).found);
+    incomplete["assets"] = Json::array(); CHECK(!parse(incomplete).found);
+    CHECK(!update::parseRelease("not json", "1.10.0", update::Architecture::X64).found);
 }
 
 // --- поле ввода ---
@@ -1003,10 +1145,214 @@ void testEnv() {
     EQ(text::lowerW(L"Сеть"), std::wstring(L"Сеть"));
 }
 
+// --- проверка перед подключением ---
+
+void testPreflight() {
+    group("проверка перед подключением");
+
+    const auto find = [](const std::vector<env::Check>& checks, const char* code) -> const env::Check* {
+        for (const env::Check& item : checks) {
+            if (item.code == code) return &item;
+        }
+        return nullptr;
+    };
+    const auto blocks = [](const std::vector<env::Check>& checks) {
+        for (const env::Check& item : checks) {
+            if (item.severity == env::Severity::Error) return true;
+        }
+        return false;
+    };
+
+    env::Snapshot healthy;
+    healthy.arch = L"x64";
+    healthy.ipv4 = true;
+    CHECK(env::preflight(healthy, true, true, true).empty());
+    CHECK(env::preflight(healthy, false, true, true).empty());
+
+    // Без ядра не работает ни один транспорт, переключение режима не поможет.
+    for (bool tunnel : { false, true }) {
+        const auto checks = env::preflight(healthy, tunnel, false, true);
+        EQ(checks.size(), 1);
+        const env::Check* missing = find(checks, "core_missing");
+        CHECK(missing != nullptr);
+        if (missing) {
+            CHECK(missing->severity == env::Severity::Error);
+            CHECK(missing->action == env::Action::None);
+            CHECK(!missing->title.empty());
+            CHECK(!missing->detail.empty());
+        }
+    }
+
+    const auto noDriver = env::preflight(healthy, true, true, false);
+    const env::Check* driver = find(noDriver, "wintun_missing");
+    CHECK(driver != nullptr);
+    if (driver) {
+        CHECK(driver->severity == env::Severity::Error);
+        CHECK(driver->action == env::Action::UseProxy);
+    }
+    CHECK(env::preflight(healthy, false, true, false).empty());
+
+    env::Snapshot arm = healthy;
+    arm.arch = L"ARM64";
+    arm.emulated = true;
+    const auto emulated = env::preflight(arm, true, true, true);
+    const env::Check* architecture = find(emulated, "tunnel_emulated");
+    CHECK(architecture != nullptr);
+    if (architecture) {
+        CHECK(architecture->severity == env::Severity::Error);
+        CHECK(architecture->action == env::Action::UseProxy);
+    }
+    CHECK(env::preflight(arm, false, true, false).empty());
+    arm.emulated = false;
+    CHECK(env::preflight(arm, true, true, true).empty());
+    arm.arch = L"x64";
+    arm.emulated = true;
+    CHECK(env::preflight(arm, true, true, true).empty());
+
+    // Когда пропали оба файла, не предлагаем заведомо неработающий режим прокси.
+    arm.arch = L"arm64";
+    const auto missingFiles = env::preflight(arm, true, false, false);
+    CHECK(blocks(missingFiles));
+    EQ(missingFiles.size(), 3);
+    for (const env::Check& item : missingFiles) CHECK(item.action == env::Action::None);
+
+    // Другой клиент и даже активный туннель — повод проверить сеть, не запрет.
+    env::Snapshot busy = healthy;
+    busy.rivals.push_back(L"Happ");
+    for (bool tunnel : { false, true }) {
+        const auto checks = env::preflight(busy, tunnel, true, true);
+        CHECK(find(checks, "vpn_running") != nullptr);
+        CHECK(!blocks(checks));
+    }
+    busy.rivals.clear();
+    env::Adapter adapter;
+    adapter.name = L"sing-tun Tunnel";
+    adapter.link = env::Link::Tunnel;
+    adapter.up = true;
+    busy.adapters.push_back(adapter);
+    const auto previousTunnel = env::preflight(busy, true, true, true);
+    CHECK(find(previousTunnel, "tunnel_active") != nullptr);
+    CHECK(!blocks(previousTunnel));
+    busy.adapters[0].up = false;
+    busy.adapters[0].gateway = true;
+    CHECK(env::preflight(busy, true, true, true).empty());
+    busy.adapters[0].up = true;
+    busy.adapters[0].link = env::Link::Virtual;
+    CHECK(env::preflight(busy, true, true, true).empty());
+
+    // Неполный снимок не доказывает, что интернета нет.
+    env::Snapshot unknown;
+    CHECK(env::preflight(unknown, true, true, true).empty());
+    env::Snapshot ipv6Only = healthy;
+    ipv6Only.ipv4 = false;
+    ipv6Only.ipv6 = true;
+    const auto ipv6 = env::preflight(ipv6Only, true, true, true);
+    CHECK(find(ipv6, "ipv4_unavailable") != nullptr);
+    CHECK(!blocks(ipv6));
+    ipv6Only.ipv6 = false;
+    adapter.link = env::Link::Physical;
+    ipv6Only.adapters.push_back(adapter);
+    const auto noAddress = env::preflight(ipv6Only, true, true, true);
+    CHECK(find(noAddress, "ipv4_unavailable") != nullptr);
+    CHECK(!blocks(noAddress));
+
+    env::Snapshot proxy = healthy;
+    proxy.systemProxy = true;
+    proxy.systemProxyServer = L"private-proxy.example.invalid:3128";
+    const auto externalProxy = env::preflight(proxy, false, true, true);
+    CHECK(find(externalProxy, "system_proxy") != nullptr);
+    CHECK(!blocks(externalProxy));
+    CHECK(env::preflight(proxy, true, true, true).empty());
+    proxy.systemProxy = false;
+    CHECK(env::preflight(proxy, false, true, true).empty());
+    proxy.systemProxy = true;
+    proxy.systemProxyServer = L"127.0.0.1:12081";
+    CHECK(env::preflight(proxy, false, true, true).empty());
+    proxy.systemProxyServer = L"http=127.0.0.1:12080;https=127.0.0.1:12080";
+    CHECK(env::preflight(proxy, false, true, true).empty());
+    proxy.systemProxyServer.clear();
+    CHECK(env::preflight(proxy, false, true, true).empty());
+
+    // Сообщение для интерфейса и код для журнала не раскрывают данные снимка.
+    env::Snapshot privateNetwork = arm;
+    const std::wstring secret = L"private-value-must-not-leak";
+    privateNetwork.ipv4 = false;
+    privateNetwork.systemProxy = true;
+    privateNetwork.systemProxyServer = secret;
+    privateNetwork.dns.push_back(secret);
+    privateNetwork.rivals.push_back(secret);
+    adapter.name = secret;
+    adapter.link = env::Link::Tunnel;
+    privateNetwork.adapters.push_back(adapter);
+    for (bool tunnel : { false, true }) {
+        const auto checks = env::preflight(privateNetwork, tunnel, false, false);
+        bool warningSeen = false;
+        for (const env::Check& item : checks) {
+            CHECK(item.title.find(secret) == std::wstring::npos);
+            CHECK(item.detail.find(secret) == std::wstring::npos);
+            CHECK(item.code.find(text::narrow(secret)) == std::string::npos);
+            if (item.severity == env::Severity::Warning) warningSeen = true;
+            if (item.severity == env::Severity::Error) CHECK(!warningSeen);
+        }
+        CHECK(warningSeen);
+    }
+}
+
+void testTray() {
+    group("модель трея");
+    AppState state;
+    state.selectedId = kAutoServerId;
+    std::map<std::string, int> pings;
+    const auto empty = tray::makeMenu(state, pings, false, false, nullptr);
+    CHECK(!empty.toggleEnabled);
+    EQ(empty.toggleLabel, std::wstring(L"Подключить"));
+    EQ(static_cast<long long>(empty.servers.size()), 1);
+    EQ(empty.servers.front().id, kAutoServerId);
+    CHECK(empty.servers.front().selected);
+    CHECK(empty.fallbackServer.empty());
+    CHECK(tray::makeMenu(state, pings, true, false, nullptr).toggleEnabled);
+
+    for (int i = 0; i < 11; ++i) {
+        Server server;
+        server.id = "tray-" + std::to_string(i);
+        server.name = "Server " + std::to_string(i);
+        pings[server.id] = 100 - i;
+        state.servers.push_back(server);
+    }
+    state.servers.back().unsupported = "unsupported transport";
+    state.favorites.insert("tray-1");
+    state.selectedId = "tray-4";
+    const auto menu = tray::makeMenu(state, pings, true, false, &state.servers.front());
+    CHECK(menu.toggleEnabled);
+    EQ(menu.toggleLabel, std::wstring(L"Отключить"));
+    EQ(static_cast<long long>(menu.servers.size()), 9); // автовыбор и восемь серверов
+    EQ(menu.servers[1].id, std::string("tray-1")); // избранное сохраняет приоритет
+    EQ(menu.servers[2].id, std::string("tray-9")); // дальше лучшие по пингу
+    CHECK(menu.servers[2].label.find(L"91 мс") != std::wstring::npos);
+    int selected = 0;
+    for (const auto& item : menu.servers) {
+        CHECK(item.id != "tray-10");
+        if (item.selected) { ++selected; EQ(item.id, std::string("tray-4")); }
+    }
+    EQ(static_cast<long long>(selected), 1);
+    const auto busy = tray::makeMenu(state, pings, true, true, &state.servers.front());
+    CHECK(!busy.toggleEnabled);
+    EQ(busy.toggleLabel, std::wstring(L"Подождите…"));
+    EQ(state.servers.front().id, std::string("tray-0")); // меню не переставляет подписку
+
+    // Меню держит собственный снимок, пока в фоне обновляется подписка.
+    state.servers[1].name = "Renamed";
+    CHECK(menu.servers[1].label.find(L"Server 1") != std::wstring::npos);
+    state.servers.resize(1);
+    pings[state.servers.front().id] = -1;
+    const auto noPing = tray::makeMenu(state, pings, false, false, &state.servers.front());
+    CHECK(noPing.servers[1].label.find(L"мс") == std::wstring::npos);
+}
+
 // --- уборка системного прокси ---
 
-// Живьем это не проверить: чтобы увидеть ошибку, надо сначала сломать человеку
-// интернет. Поэтому решение отделено от реестра и проверяется тут.
+// Политика проверяется без Windows, полный цикл записи — в отдельной ветке
+// реестра, которая не является Internet Settings и не уведомляет WinINet.
 void testSystemProxy() {
     group("системный прокси");
 
@@ -1018,6 +1364,14 @@ void testSystemProxy() {
     CHECK(!sysproxy::ours(L"proxy.company.local:3128"));
     CHECK(!sysproxy::ours(L"127.0.0.1:8080"));
     CHECK(!sysproxy::ours(L""));
+    CHECK(sysproxy::ours(L"http://127.0.0.1:12080", 12080));
+    CHECK(sysproxy::ours(L" http=127.0.0.1:12081 ; https=127.0.0.1:12081 ", 12081));
+    CHECK(!sysproxy::ours(L"127.0.0.1:12081", 12080));
+    CHECK(!sysproxy::ours(L"proxy127.0.0.1:12080"));
+    CHECK(!sysproxy::ours(L"127.0.0.1:120800"));
+    CHECK(!sysproxy::ours(L"127.0.0.1:12080.example.org"));
+    CHECK(!sysproxy::ours(L"http=127.0.0.1:12080;https=proxy.company.local:3128"));
+    CHECK(!sysproxy::ours(L"http=127.0.0.1:12080;https=127.0.0.1:12081", 12080));
 
     sysproxy::Saved nothing;
 
@@ -1028,12 +1382,15 @@ void testSystemProxy() {
     sysproxy::Saved corporate;
     corporate.valid = true;
     corporate.enabled = true;
+    corporate.port = 12080;
+    corporate.session = L"unit-session";
+    corporate.activated = true;
     corporate.server = L"proxy.company.local:3128";
     CHECK(sysproxy::plan(true, L"proxy.company.local:3128", corporate).action == sysproxy::Plan::Action::Leave);
     CHECK(sysproxy::plan(true, L"10.0.0.1:8080", nothing).action == sysproxy::Plan::Action::Leave);
 
-    // Остался наш адрес, а до нас было пусто — просто убираем.
-    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", nothing).action == sysproxy::Plan::Action::Clear);
+    // Без снимка нет доказательства владения: чужой клиент мог занять тот же порт.
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", nothing).action == sysproxy::Plan::Action::Leave);
 
     // Остался наш адрес, а до нас стоял корпоративный — возвращаем корпоративный.
     corporate.skip = L"*.company.local;<local>";
@@ -1041,24 +1398,205 @@ void testSystemProxy() {
     CHECK(back.action == sysproxy::Plan::Action::Restore);
     EQ(back.server, std::wstring(L"proxy.company.local:3128"));
     EQ(back.skip, std::wstring(L"*.company.local;<local>"));
+    CHECK(back.enabled);
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12081", corporate).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", corporate, 12081).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(true, L"http=127.0.0.1:12080;https=proxy.company.local:3128", corporate).action == sysproxy::Plan::Action::Leave);
+    sysproxy::Saved legacy = corporate;
+    legacy.port = 0;
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", legacy).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12081", legacy).action == sysproxy::Plan::Action::Leave);
+    legacy.port = -1;
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", legacy).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", legacy, 12080).action == sysproxy::Plan::Action::Leave);
+    legacy.port = 65535;
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", legacy).action == sysproxy::Plan::Action::Leave);
 
-    // Запись есть, но прокси до нас был выключен — возвращать нечего, убираем.
+    // Выключенный корпоративный адрес тоже сохраняем: пользователь мог оставить
+    // его на случай рабочей сети. Включать его при восстановлении нельзя.
     sysproxy::Saved wasOff;
     wasOff.valid = true;
     wasOff.enabled = false;
-    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", wasOff).action == sysproxy::Plan::Action::Clear);
+    wasOff.port = 12080;
+    wasOff.session = L"unit-session";
+    wasOff.activated = true;
+    wasOff.server = L"proxy.company.local:3128";
+    wasOff.skip = L"<local>";
+    const auto disabled = sysproxy::plan(true, L"127.0.0.1:12080", wasOff);
+    CHECK(disabled.action == sysproxy::Plan::Action::Restore);
+    CHECK(!disabled.enabled);
+    EQ(disabled.server, wasOff.server);
+    EQ(disabled.skip, wasOff.skip);
+
+    // Ядро больше не меняет Windows. Выключенный флаг означает ручное действие;
+    // отключение Vinyl не должно заново включать прежний корпоративный прокси.
+    CHECK(sysproxy::plan(false, L"http://127.0.0.1:12080", corporate, 12080).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(false, L"proxy.company.local:3128", corporate, 12080).action == sysproxy::Plan::Action::Leave);
+    CHECK(sysproxy::plan(false, L"", corporate, 12080).action == sysproxy::Plan::Action::Leave);
+    sysproxy::Saved prepared = corporate;
+    prepared.activated = false;
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", prepared).action == sysproxy::Plan::Action::Leave);
+    prepared.activating = true;
+    CHECK(sysproxy::plan(false, L"127.0.0.1:12080", prepared).action == sysproxy::Plan::Action::Restore);
+
+    // Адрес уже записан, а завершающий флаг или исключения записать не удалось.
+    // Сохранённый этап отката разрешает завершение, но не отменяет новую ручную
+    // настройку на совсем другой адрес.
+    sysproxy::Saved partial = corporate;
+    partial.restoring = true;
+    CHECK(sysproxy::plan(false, L"127.0.0.1:12080", partial).action == sysproxy::Plan::Action::Restore);
+    const auto resume = sysproxy::plan(false, corporate.server, partial);
+    CHECK(resume.action == sysproxy::Plan::Action::Restore);
+    CHECK(resume.enabled);
+    CHECK(sysproxy::plan(true, L"another.company.local:8080", partial).action == sysproxy::Plan::Action::Leave);
+    partial.enabled = false;
+    const auto resumeDisabled = sysproxy::plan(true, corporate.server, partial);
+    CHECK(resumeDisabled.action == sysproxy::Plan::Action::Restore);
+    CHECK(!resumeDisabled.enabled);
+    partial.port = 0;
+    CHECK(sysproxy::plan(false, corporate.server, partial).action == sysproxy::Plan::Action::Leave);
+
+    // Прежний выключенный localhost — тоже выключенный. Его нельзя оживить при
+    // импорте старых настроек или после ручного переключения режима Windows.
+    wasOff.server = L"127.0.0.1:12080";
+    const auto inherited = sysproxy::plan(true, L"127.0.0.1:12080", wasOff);
+    CHECK(inherited.action == sysproxy::Plan::Action::Restore);
+    CHECK(!inherited.enabled);
+    EQ(inherited.server, wasOff.server);
 
     // Битая запись: включено, а адреса нет. Включать пустой прокси нельзя, это и есть
     // "интернет пропал", только нашими руками.
     sysproxy::Saved broken;
     broken.valid = true;
     broken.enabled = true;
+    broken.port = 12080;
+    broken.session = L"unit-session";
+    broken.activated = true;
     CHECK(sysproxy::plan(true, L"127.0.0.1:12080", broken).action == sysproxy::Plan::Action::Clear);
+    broken.server = L"127.0.0.1:12080";
+    CHECK(sysproxy::plan(true, L"127.0.0.1:12080", broken).action == sysproxy::Plan::Action::Clear);
+
+    // Настоящий backend реестра, но все пути замкнуты на одноразовую ветку.
+    const std::wstring root = L"Software\\Vinyl\\Tests\\proxy-" + std::to_wstring(GetCurrentProcessId()) +
+                              L"-" + std::to_wstring(GetTickCount64());
+    auto store = sysproxy::RegistryStore::sandbox(root);
+    const std::wstring currentPath = root + L"\\Settings";
+    const std::wstring backupPath = root + L"\\Session";
+    struct Cleanup {
+        std::wstring path;
+        ~Cleanup() { RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str()); }
+    } cleanup{ root };
+    auto putString = [&](const std::wstring& path, const wchar_t* name, const std::wstring& value) {
+        CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, path.c_str(), name, REG_SZ, value.c_str(),
+              static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+    };
+    auto putNumber = [&](const std::wstring& path, const wchar_t* name, DWORD value) {
+        CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, path.c_str(), name, REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS);
+    };
+    auto getString = [&](const std::wstring& path, const wchar_t* name) {
+        wchar_t value[512] = {};
+        DWORD size = sizeof(value);
+        CHECK(RegGetValueW(HKEY_CURRENT_USER, path.c_str(), name, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS);
+        return std::wstring(value);
+    };
+    auto getNumber = [&](const std::wstring& path, const wchar_t* name) {
+        DWORD value = 0, size = sizeof(value);
+        const LONG result = RegGetValueW(HKEY_CURRENT_USER, path.c_str(), name, RRF_RT_REG_DWORD, nullptr, &value, &size);
+        CHECK(result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND);
+        return value;
+    };
+    HKEY created = nullptr;
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, currentPath.c_str(), 0, nullptr, 0, KEY_READ | KEY_SET_VALUE,
+                         nullptr, &created, nullptr) == ERROR_SUCCESS);
+    if (created) RegCloseKey(created);
+    putNumber(currentPath, L"ProxyEnable", 1);
+    putString(currentPath, L"ProxyServer", corporate.server);
+    putString(currentPath, L"ProxyOverride", corporate.skip);
+
+    auto session = store.begin(12080);
+    CHECK(static_cast<bool>(session));
+    CHECK(!store.begin(12081)); // живой снимок нельзя заменить другим
+    EQ(getString(currentPath, L"ProxyServer"), corporate.server);
+    auto wrong = session;
+    wrong.id = L"another-session";
+    CHECK(!store.activate(wrong));
+    CHECK(!store.restore(sysproxy::Session{ 12080, L"" }));
+    CHECK(store.activate(session));
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"127.0.0.1:12080"));
+    EQ(getString(currentPath, L"ProxyOverride"), std::wstring(L"<local>"));
+    CHECK(getNumber(currentPath, L"ProxyEnable") == 1);
+    CHECK(store.restore(session));
+    EQ(getString(currentPath, L"ProxyServer"), corporate.server);
+    EQ(getString(currentPath, L"ProxyOverride"), corporate.skip);
+    CHECK(getNumber(currentPath, L"ProxyEnable") == 1);
+    CHECK(getNumber(backupPath, L"ProxySaved") == 0);
+
+    // Ошибка ядра до readiness не успевает изменить прокси.
+    session = store.begin(12080);
+    CHECK(static_cast<bool>(session));
+    CHECK(store.restore(session));
+    EQ(getString(currentPath, L"ProxyServer"), corporate.server);
+
+    // Ручная замена во время подключения отменяет activate; после подключения
+    // такой адрес переживает stop, потому что ядро больше его не выключает.
+    session = store.begin(12080);
+    putString(currentPath, L"ProxyServer", L"new.company.local:8080");
+    CHECK(!store.activate(session));
+    CHECK(store.restore(session));
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"new.company.local:8080"));
+    session = store.begin(12080);
+    CHECK(store.activate(session));
+    putString(currentPath, L"ProxyServer", L"manual.company.local:8080");
+    CHECK(store.restore(session));
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"manual.company.local:8080"));
+    CHECK(getNumber(currentPath, L"ProxyEnable") == 1);
+
+    // Отложенный cleanup предыдущей сессии не выключает следующую на том же порту.
+    const auto previousSession = session;
+    session = store.begin(12080);
+    CHECK(store.activate(session));
+    CHECK(!store.restore(previousSession));
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"127.0.0.1:12080"));
+    // Потеряли процесс приложения: startup восстанавливает по сохранённой сессии.
+    CHECK(store.restore());
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"manual.company.local:8080"));
+
+    // Выключенный прежде адрес возвращается выключенным, с исходными исключениями.
+    putNumber(currentPath, L"ProxyEnable", 0);
+    session = store.begin(12081);
+    CHECK(store.activate(session));
+    CHECK(store.restore(session));
+    CHECK(getNumber(currentPath, L"ProxyEnable") == 0);
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"manual.company.local:8080"));
+
+    // Прерывание между отдельными записями activate и restore. Стадии на диске
+    // позволяют штатному коду завершить откат даже после перезапуска приложения.
+    session = store.begin(12081);
+    putNumber(backupPath, L"ProxyActivating", 1);
+    putString(currentPath, L"ProxyServer", L"127.0.0.1:12081");
+    CHECK(store.restore());
+    CHECK(getNumber(currentPath, L"ProxyEnable") == 0);
+    EQ(getString(currentPath, L"ProxyServer"), std::wstring(L"manual.company.local:8080"));
+    session = store.begin(12081);
+    CHECK(store.activate(session));
+    putNumber(backupPath, L"ProxyRestoring", 1);
+    putNumber(currentPath, L"ProxyEnable", 0);
+    putString(currentPath, L"ProxyServer", L"manual.company.local:8080");
+    CHECK(store.restore(session));
+    CHECK(getNumber(currentPath, L"ProxyEnable") == 0);
+    CHECK(getNumber(backupPath, L"ProxySaved") == 0);
+
+    bool rejected = false;
+    try { (void)sysproxy::RegistryStore::sandbox(L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    CHECK(rejected);
 }
 
 } // namespace
 
 int main() {
+    testCustomDns();
+    testInterfaceAndGuardConfig();
     testText();
     testProxyUri();
     testFlags();
@@ -1072,6 +1610,8 @@ int main() {
     testUpdate();
     testTextInput();
     testEnv();
+    testPreflight();
+    testTray();
     testSystemProxy();
 
     printf("\n----------------------------------------\n");

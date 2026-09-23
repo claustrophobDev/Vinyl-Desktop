@@ -83,7 +83,7 @@ bool serverSortFromKey(const std::string& key, ServerSort& out);
 void sortServers(const std::vector<Server>& servers, std::vector<size_t>& indexes, ServerSort mode,
                  const std::map<std::string, int>& pings, const std::set<std::string>& favorites);
 
-enum class RemoteDns { Cloudflare, Google, Quad9 };
+enum class RemoteDns { Cloudflare, Google, Quad9, Custom };
 
 const char* dnsTitle(RemoteDns d);
 const char* dnsAddress(RemoteDns d);
@@ -95,6 +95,9 @@ struct Settings {
     ServerSort sort = ServerSort::Default;
     bool ipv6 = false;
     RemoteDns dns = RemoteDns::Cloudflare;
+    std::string customDnsUrl;
+    // Пусто — выбор ядра; иначе точное имя интерфейса Windows, выбранное человеком.
+    std::string outboundInterface;
     bool autoConnect = false;
     // пока туннель поднимается заново, не выпускать трафик мимо него
     bool killSwitch = false;

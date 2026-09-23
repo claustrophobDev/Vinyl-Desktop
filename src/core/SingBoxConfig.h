@@ -23,6 +23,8 @@ inline const int kPortRange = 10;
 struct Ports {
     int clashApi = kClashApiPort;
     int proxy = kProxyPort;
+    // Имя выбирает владелец процесса. Пусто — обычный конфиг без внешней защиты.
+    std::string tunName;
 };
 
 const std::vector<std::string>& ruDomains();

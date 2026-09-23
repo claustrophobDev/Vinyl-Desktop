@@ -127,7 +127,7 @@ int dump(const std::string& dir, const std::string& name, const std::string& lin
 // проверка подписки живьем: что ответил сервер и сколько серверов удалось разобрать
 static int checkSubscription(const std::string& url) {
     printf("тянем подписку...\n");
-    http::Response response = http::get(url);
+    http::Response response = http::get(url, nullptr, 20000, http::RequestProfile::Subscription);
     printf("  код ответа:   %d\n", response.status);
     if (!response.error.empty()) printf("  ошибка:       %s\n", response.error.c_str());
     printf("  тело:         %zu байт\n", response.body.size());
@@ -314,6 +314,88 @@ static int checkStop() {
     return graceful ? 0 : 1;
 }
 
+// Живое ядро без API не должно становиться «подключённым». Конфиг слушает только
+// localhost: системный прокси, адаптеры и маршруты рабочей машины не меняются.
+static int checkReadiness() {
+    paths::ensureDataDir();
+    if (GetFileAttributesW(paths::coreExe().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        printf("рядом нет core/sing-box.exe, пропускаем\n");
+        return 2;
+    }
+    const int apiPort = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
+    const int inPort = net::freePort(18080, 20);
+    if (apiPort == 0 || inPort == 0) {
+        printf("не нашлось свободных портов, пропускаем\n");
+        return 2;
+    }
+    applog::open();
+
+    const std::string common =
+        R"({"log":{"level":"warn","timestamp":false},)"
+        R"("inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":)" +
+        std::to_string(inPort) + R"(}],"outbounds":[{"type":"direct","tag":"direct"}],)"
+        R"("route":{"final":"direct"})";
+    const std::string silent = common + "}";
+    const std::string ready = common +
+        R"(,"experimental":{"clash_api":{"external_controller":"127.0.0.1:)" +
+        std::to_string(apiPort) + R"("}}})";
+
+    Tunnel core;
+    int runningEvents = 0;
+    core.onState([&](VpnState state, const std::string&) {
+        if (state == VpnState::Running) ++runningEvents;
+    });
+    bool ok = true;
+    DWORD handlesBefore = 0;
+    DWORD handlesAfter = 0;
+    // Первый круг прогревает WinHTTP, второй проверяет повторный отказ того же
+    // объекта. Между отказами успешный старт доказывает, что ресурсы освобождены.
+    for (int cycle = 0; cycle < 2 && ok; ++cycle) {
+        runningEvents = 0;
+        const ULONGLONG started = GetTickCount64();
+        const bool connected = core.startWithConfig(silent, true, apiPort);
+        const ULONGLONG spent = GetTickCount64() - started;
+        const bool timedOut = spent >= 8000 && spent < 20000;
+        const bool truthful = !connected && core.state() == VpnState::Error &&
+                              runningEvents == 0 && !core.message().empty();
+        const bool cleaned = core.stoppedGracefully() && net::freePort(inPort, 1) == inPort;
+        if (!timedOut || !truthful || !cleaned) {
+            printf("ошибка readiness: круг %d, %llu мс, truthful=%d, cleaned=%d\n",
+                   cycle + 1, spent, truthful, cleaned);
+            ok = false;
+            break;
+        }
+        if (!core.startWithConfig(ready, true, apiPort) || core.state() != VpnState::Running) {
+            printf("после таймаута ядро не удалось запустить повторно: %s\n", core.message().c_str());
+            ok = false;
+            break;
+        }
+        core.stop();
+        if (!core.stoppedGracefully() || net::freePort(inPort, 1) != inPort) {
+            printf("повторный запуск оставил занятый порт или не закрылся сам\n");
+            ok = false;
+            break;
+        }
+        // Закрытие асинхронных запросов завершается последними callbacks WinHTTP.
+        Sleep(100);
+        if (cycle == 0) GetProcessHandleCount(GetCurrentProcess(), &handlesBefore);
+        else GetProcessHandleCount(GetCurrentProcess(), &handlesAfter);
+    }
+    core.stop();
+    if (handlesBefore && handlesAfter > handlesBefore + 2) {
+        printf("после повторного таймаута выросло число хендлов: %lu -> %lu\n",
+               static_cast<unsigned long>(handlesBefore), static_cast<unsigned long>(handlesAfter));
+        ok = false;
+    }
+    const std::string verdict = ok ? "readiness: таймаут не выдаётся за подключение, повторный запуск работает"
+                                   : "readiness: проверка не прошла";
+    printf("%s\n", verdict.c_str());
+    std::ofstream out(paths::dataDir() + L"\\readiness-test.txt", std::ios::binary | std::ios::trunc);
+    out << verdict << "\nхендлы: " << handlesBefore << " -> " << handlesAfter << "\n";
+    applog::close();
+    return ok ? 0 : 1;
+}
+
 // Много кругов подряд: человек щёлкает переподключением, программа сама поднимает
 // туннель после обрывов и после сна. Ищем залипания и утечку хендлов на ядре.
 static int checkStress(int cycles) {
@@ -393,6 +475,9 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "--stoptest") {
         return checkStop();
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--readiness") {
+        return checkReadiness();
     }
     if (argc >= 2 && std::string(argv[1]) == "--stress") {
         return checkStress(argc >= 3 ? atoi(argv[2]) : 20);
@@ -482,6 +567,22 @@ int main(int argc, char** argv) {
     Settings withIpv6;
     withIpv6.ipv6 = true;
     bad += dump(dir, "ipv6", kSamples[0].link, routingFor(AppMode::All), withIpv6);
+
+    Settings ownDns;
+    ownDns.dns = RemoteDns::Custom;
+    ownDns.customDnsUrl = "https://dns.example:8443/profile";
+    bad += dump(dir, "custom-doh", kSamples[0].link, routingFor(AppMode::All), ownDns);
+    ownDns.customDnsUrl = "https://[2606:4700:4700::1111]/dns-query";
+    bad += dump(dir, "custom-doh-ipv6", kSamples[0].link, routingFor(AppMode::All), ownDns);
+
+    Settings guarded;
+    guarded.killSwitch = true;
+    bad += dump(dir, "guard-bootstrap", kSamples[0].link, routingFor(AppMode::All), guarded);
+    ownDns.killSwitch = true;
+    bad += dump(dir, "guard-custom-doh", kSamples[0].link, routingFor(AppMode::All), ownDns);
+    Settings bound;
+    bound.outboundInterface = "Ethernet";
+    bad += dump(dir, "explicit-interface", kSamples[0].link, routingFor(AppMode::All), bound);
 
     printf("\nне разобралось: %d\n", bad);
     return bad == 0 ? 0 : 1;

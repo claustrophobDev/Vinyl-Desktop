@@ -80,6 +80,8 @@ public:
     void setIpv6(bool on);
     void setKillSwitch(bool on);
     void setDns(RemoteDns dns);
+    bool setCustomDns(const std::string& url);
+    void setOutboundInterface(const std::string& name);
     void setAutoConnect(bool on);
 
     // "а точно ли работает": спрашиваем внешний сервис, откуда нас видно.

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <winhttp.h>
+#include <shlwapi.h>
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "core/Text.h"
 
@@ -18,7 +20,70 @@ namespace {
 // панели с таким агентом отдают список ссылок, а не свою html-страничку
 const wchar_t* kUserAgent = L"v2rayNG/1.10.5";
 constexpr size_t kMaxBody = 8 * 1024 * 1024;
+constexpr size_t kMaxUrl = 64 * 1024;
 using Clock = std::chrono::steady_clock;
+
+struct ParsedUrl {
+    std::wstring full;
+    std::wstring host;
+    std::wstring normalizedHost;
+    std::wstring target;
+    INTERNET_PORT port = 0;
+    bool secure = false;
+};
+
+bool parseUrl(const std::string& url, ParsedUrl& out, std::string& error) {
+    out.full = text::wide(text::trim(url));
+    if (out.full.empty()) { error = "Пустая ссылка"; return false; }
+    // Встроенный NUL и обратный слэш допускают разное толкование адреса парсером
+    // и сетевым слоем. Проверка origin должна работать с тем же адресом, что GET.
+    if (out.full.size() > kMaxUrl || std::any_of(out.full.begin(), out.full.end(),
+            [](wchar_t c) { return c < 32 || c == 127 || c == L'\\'; })) {
+        error = "Некорректная HTTP-ссылка";
+        return false;
+    }
+    const size_t hash = out.full.find(L'#');
+    if (hash != std::wstring::npos) out.full.resize(hash);
+    // WinHttpCrackUrl неверно разбирает http://host?query без явного пути.
+    // Дополняем пустой путь до '/', сохраняя исходный запрос без декодирования.
+    const size_t scheme = out.full.find(L"://");
+    if (scheme != std::wstring::npos) {
+        const size_t firstPath = out.full.find_first_of(L"/?", scheme + 3);
+        if (firstPath != std::wstring::npos && out.full[firstPath] == L'?') out.full.insert(firstPath, 1, L'/');
+    }
+
+    URL_COMPONENTS parts = {};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = static_cast<DWORD>(-1);
+    parts.dwUrlPathLength = static_cast<DWORD>(-1);
+    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+    if (!WinHttpCrackUrl(out.full.c_str(), static_cast<DWORD>(out.full.size()), ICU_REJECT_USERPWD, &parts) ||
+        parts.dwHostNameLength == 0 || parts.nPort == 0 ||
+        (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS)) {
+        error = "Не получилось разобрать HTTP-ссылку";
+        return false;
+    }
+    out.host.assign(parts.lpszHostName, parts.dwHostNameLength);
+    if (out.host.find_first_of(L" /?#@") != std::wstring::npos) {
+        error = "Некорректный адрес сервера";
+        return false;
+    }
+    out.normalizedHost = text::lowerW(out.host);
+    // DNS не различает регистр и завершающую точку. Порт WinHTTP уже подставил
+    // по схеме, поэтому example:443 и example для HTTPS имеют один origin.
+    while (!out.normalizedHost.empty() && out.normalizedHost.back() == L'.') out.normalizedHost.pop_back();
+    if (out.normalizedHost.empty()) { error = "Некорректный адрес сервера"; return false; }
+    if (parts.dwUrlPathLength) out.target.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (out.target.empty()) out.target = L"/";
+    if (parts.dwExtraInfoLength) out.target.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    out.port = parts.nPort;
+    out.secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+    return true;
+}
+
+bool isRedirect(int status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
 
 struct Handle {
     explicit Handle(HINTERNET value) : value(value) {}
@@ -156,7 +221,7 @@ std::wstring deviceId() {
     return text::wide("vinyl-" + text::sha1Short(seed));
 }
 
-std::wstring extraHeaders() {
+std::wstring subscriptionHeaders() {
     static const std::wstring headers = [] {
         wchar_t model[MAX_COMPUTERNAME_LENGTH + 1] = {};
         DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
@@ -185,55 +250,28 @@ std::string headerValue(HINTERNET request, const wchar_t* name) {
     return text::narrow(buffer);
 }
 
-} // namespace
-
-Response get(const std::string& url, const std::atomic<bool>* cancel, int timeoutMs) {
+Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
+                 Clock::time_point deadline, RequestProfile profile) {
     Response out;
-    const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
     if (interrupted(cancel, deadline, out.error)) return out;
-    std::wstring wide = text::wide(text::trim(url));
-
-    // хвост после решетки это название подписки, серверу он не нужен
-    size_t hash = wide.find(L'#');
-    if (hash != std::wstring::npos) wide.resize(hash);
-    if (wide.empty()) {
-        out.error = "Пустая ссылка";
-        return out;
-    }
-
-    // WinHTTP возвращает части исходной строки: длинный токен не обрезается.
-    URL_COMPONENTS parts = {};
-    parts.dwStructSize = sizeof(parts);
-    parts.dwHostNameLength = static_cast<DWORD>(-1);
-    parts.dwUrlPathLength = static_cast<DWORD>(-1);
-    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts) || parts.dwHostNameLength == 0 ||
-        (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS)) {
-        out.error = "Не получилось разобрать HTTP-ссылку";
-        return out;
-    }
-    std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
-    std::wstring target;
-    if (parts.dwUrlPathLength) target.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
-    if (target.empty()) target = L"/";
-    if (parts.dwExtraInfoLength) target.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-
-    const bool local = _wcsicmp(host.c_str(), L"localhost") == 0 || host == L"127.0.0.1" ||
-                       host == L"::1" || host == L"[::1]";
+    ParsedUrl parsed;
+    if (!parseUrl(url, parsed, out.error)) return out;
+    const bool local = parsed.normalizedHost == L"localhost" || parsed.normalizedHost == L"127.0.0.1" ||
+                       parsed.normalizedHost == L"::1" || parsed.normalizedHost == L"[::1]";
     HINTERNET session = sharedSession();
     if (!session) {
         out.error = "Не поднялась сетевая сессия";
         return out;
     }
 
-    Handle connection(WinHttpConnect(session, host.c_str(), parts.nPort, 0));
+    Handle connection(WinHttpConnect(session, parsed.host.c_str(), parsed.port, 0));
     if (!connection.value) {
         out.error = "Не получилось соединиться с сервером";
         return out;
     }
     static const wchar_t* kAccept[] = { L"*/*", nullptr };
-    DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-    Handle request(WinHttpOpenRequest(connection.value, L"GET", target.c_str(), nullptr,
+    DWORD flags = parsed.secure ? WINHTTP_FLAG_SECURE : 0;
+    Handle request(WinHttpOpenRequest(connection.value, L"GET", parsed.target.c_str(), nullptr,
                                       WINHTTP_NO_REFERER, kAccept, flags));
     if (!request.value) {
         out.error = "Не получилось отправить запрос";
@@ -241,12 +279,17 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
     }
 
     // Сессия общая, поэтому все, что зависит от конкретного запроса, ставим на сам запрос.
-    const int timeout = std::max(timeoutMs, 1);
+    const int timeout = static_cast<int>(std::max(1ll,
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count()));
     WinHttpSetTimeouts(request.value, timeout, timeout, timeout, timeout);
 
-    // сохраняем совместимость с панелями, которые перенаправляют подписку на http
-    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    // WinHTTP переносит добавленные вручную заголовки даже на чужой домен.
+    // Каждый переход проверяем сами и создаём новый request без чужого контекста.
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect))) {
+        out.error = "Не удалось настроить безопасное перенаправление";
+        return out;
+    }
 
     if (!local) {
         // Другой VPN может сменить системный прокси, пока Vinyl открыт.
@@ -259,8 +302,8 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
             WinHttpSetOption(request.value, WINHTTP_OPTION_PROXY, &info, sizeof(info));
         }
     }
-    if (!local) {
-        const std::wstring& extra = extraHeaders();
+    if (profile == RequestProfile::Subscription) {
+        const std::wstring& extra = subscriptionHeaders();
         WinHttpAddRequestHeaders(request.value, extra.c_str(), static_cast<DWORD>(extra.size()),
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
@@ -301,8 +344,14 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
         return out;
     }
     out.status = static_cast<int>(status);
+    if (isRedirect(out.status)) {
+        // Тело редиректа не нужно: его размер и скорость не должны задерживать
+        // переход, а заголовки подписки принадлежат только конечному ответу.
+        out.headers["location"] = headerValue(request.value, L"Location");
+        return out;
+    }
     if (status < 200 || status > 299) {
-        out.error = "Сервер подписки ответил кодом " + std::to_string(status);
+        out.error = "Сервер ответил кодом " + std::to_string(status);
         return out;
     }
     out.headers["subscription-userinfo"] = headerValue(request.value, L"subscription-userinfo");
@@ -339,6 +388,67 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
     out.body = std::move(body);
     out.ok = true;
     return out;
+}
+
+} // namespace
+
+Redirect resolveRedirect(const std::string& currentUrl, const std::string& location, RequestProfile profile) {
+    Redirect out;
+    ParsedUrl current;
+    if (!parseUrl(currentUrl, current, out.error)) return out;
+    const std::wstring next = text::wide(text::trim(location));
+    if (next.empty()) { out.error = "Сервер не указал адрес перенаправления"; return out; }
+    if (next.size() > kMaxUrl || std::any_of(next.begin(), next.end(),
+            [](wchar_t c) { return c < 32 || c == 127 || c == L'\\'; })) {
+        out.error = "Некорректный адрес перенаправления";
+        return out;
+    }
+
+    // UrlCombine сохраняет экранированные токены, разрешает ../, ?query и //host.
+    // Размер динамический: длинные ссылки подписок не обрезаем до MAX_PATH.
+    DWORD count = static_cast<DWORD>(current.full.size() + next.size() + 2);
+    std::vector<wchar_t> combined(count);
+    HRESULT result = UrlCombineW(current.full.c_str(), next.c_str(), combined.data(), &count, 0);
+    if (result == E_POINTER && count <= kMaxUrl + 1) {
+        combined.resize(count);
+        result = UrlCombineW(current.full.c_str(), next.c_str(), combined.data(), &count, 0);
+    }
+    if (FAILED(result) || count > kMaxUrl) {
+        out.error = "Не получилось разобрать адрес перенаправления";
+        return out;
+    }
+    ParsedUrl target;
+    if (!parseUrl(text::narrow(std::wstring(combined.data(), count)), target, out.error)) return out;
+    if (current.secure && !target.secure) {
+        out.error = "Сервер перенаправляет HTTPS на незащищённый HTTP. Переход запрещён";
+        return out;
+    }
+    const bool sameOrigin = current.secure == target.secure && current.port == target.port &&
+                            current.normalizedHost == target.normalizedHost;
+    out.profile = sameOrigin ? profile : RequestProfile::General;
+    out.url = text::narrow(target.full);
+    out.allowed = true;
+    return out;
+}
+
+Response get(const std::string& url, const std::atomic<bool>* cancel, int timeoutMs, RequestProfile profile) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
+    std::string current = url;
+    for (int followed = 0; ; ++followed) {
+        Response out = getOnce(current, cancel, deadline, profile);
+        if (!isRedirect(out.status) || !out.error.empty()) return out;
+        if (interrupted(cancel, deadline, out.error)) return out;
+        if (followed >= kMaxRedirects) {
+            out.error = "Слишком много перенаправлений";
+            return out;
+        }
+        const Redirect next = resolveRedirect(current, out.headers["location"], profile);
+        if (!next.allowed) { out.error = next.error; return out; }
+        current = next.url;
+        // General никогда не повышается обратно до Subscription, даже если
+        // чужой сервер перенаправил запрос на исходную панель.
+        profile = next.profile;
+    }
 }
 
 } // namespace http

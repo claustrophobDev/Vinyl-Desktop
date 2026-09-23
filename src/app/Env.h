@@ -5,7 +5,7 @@
 
 // Что за машина под нами.
 //
-// Нужно это не программе, а журналу. Отзывы приходят одинаковые — "не работает", — а
+// Снимок нужен журналу и проверке перед подключением. Отзывы одинаковые — "не работает", — а
 // причина каждый раз своя: десятка вместо одиннадцати, арм вместо интела, антивирус,
 // hyper-v со своими адаптерами, чужой vpn, корпоративный прокси. Разбирать такое по
 // переписке невозможно, поэтому снимок машины пишем в журнал сами, на старте.
@@ -20,6 +20,7 @@ struct Adapter {
     unsigned metric = 0;
     bool up = false;
     bool gateway = false;   // через него уходит маршрут по умолчанию
+    std::wstring alias;     // имя для route.default_interface, а не описание драйвера
 };
 
 struct Snapshot {
@@ -38,6 +39,24 @@ struct Snapshot {
 };
 
 Snapshot take();
+
+enum class Severity { Warning, Error };
+enum class Action { None, UseProxy };
+
+struct Check {
+    std::string code;           // постоянный код для журнала, без адресов и настроек
+    Severity severity;
+    Action action;
+    std::wstring title;
+    std::wstring detail;
+};
+
+// Чистая проверка снимка: ошибки идут первыми, предупреждения запуск не запрещают.
+// UseProxy предлагаем только тогда, когда для этого режима есть ядро.
+std::vector<Check> preflight(const Snapshot& snapshot, bool tunnelMode,
+                             bool corePresent, bool wintunPresent, const std::wstring& selectedInterface = {});
+// Свежий снимок и наличие файлов рядом с программой; систему не изменяет.
+std::vector<Check> checkConnection(bool tunnelMode, const std::wstring& selectedInterface = {});
 
 // снимок человеческими строками: одни и те же и в журнал, и на консоль
 std::vector<std::string> describe(const Snapshot& snapshot);

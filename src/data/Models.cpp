@@ -140,6 +140,7 @@ const char* dnsTitle(RemoteDns d) {
     case RemoteDns::Cloudflare: return "Cloudflare";
     case RemoteDns::Google:     return "Google";
     case RemoteDns::Quad9:      return "Quad9";
+    case RemoteDns::Custom:     return "Свой DoH";
     }
     return "Cloudflare";
 }
@@ -149,6 +150,7 @@ const char* dnsAddress(RemoteDns d) {
     case RemoteDns::Cloudflare: return "1.1.1.1";
     case RemoteDns::Google:     return "8.8.8.8";
     case RemoteDns::Quad9:      return "9.9.9.9";
+    case RemoteDns::Custom:     return "";
     }
     return "1.1.1.1";
 }
@@ -178,6 +180,7 @@ const char* dnsKey(RemoteDns d) {
     case RemoteDns::Cloudflare: return "CLOUDFLARE";
     case RemoteDns::Google:     return "GOOGLE";
     case RemoteDns::Quad9:      return "QUAD9";
+    case RemoteDns::Custom:     return "CUSTOM";
     }
     return "CLOUDFLARE";
 }
@@ -186,5 +189,6 @@ bool dnsFromKey(const std::string& key, RemoteDns& out) {
     if (key == "CLOUDFLARE") { out = RemoteDns::Cloudflare; return true; }
     if (key == "GOOGLE")     { out = RemoteDns::Google;     return true; }
     if (key == "QUAD9")      { out = RemoteDns::Quad9;      return true; }
+    if (key == "CUSTOM")     { out = RemoteDns::Custom;     return true; }
     return false;
 }

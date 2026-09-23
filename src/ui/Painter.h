@@ -11,6 +11,7 @@
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+struct IWICBitmap;
 
 // шрифты те же по размерам что и в мобильной типографике
 enum class Font {
@@ -39,6 +40,8 @@ enum class Grad { Horizontal, Vertical, Diagonal };
 class Painter {
 public:
     bool create(HWND hwnd, UINT dpi);
+    // Те же экраны можно отрисовать в память для документации и визуальных тестов.
+    bool createBitmap(IWICBitmap* bitmap, UINT dpi);
     void discard();
     void resize(UINT width, UINT height);
     void setDpi(UINT dpi);
@@ -133,6 +136,7 @@ private:
     };
 
     IDWriteTextFormat* format(Font font) const;
+    bool prepare(UINT dpi);
     bool makeFonts();
     LayoutEntry* layout(const std::wstring& s, Font font, float width, float height,
                         Align align, VAlign valign, bool trim, float fontSize = 0.f);
@@ -140,7 +144,8 @@ private:
 
     ComPtr<ID2D1Factory> d2d_;
     ComPtr<IDWriteFactory> dwrite_;
-    ComPtr<ID2D1HwndRenderTarget> rt_;
+    ComPtr<ID2D1RenderTarget> rt_;
+    ComPtr<ID2D1HwndRenderTarget> windowTarget_;
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<IDWriteTextFormat> fonts_[(int)Font::Count];
     ComPtr<IDWriteInlineObject> ellipsis_[(int)Font::Count];

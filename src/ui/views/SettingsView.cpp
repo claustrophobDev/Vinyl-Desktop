@@ -96,8 +96,9 @@ float SettingsView::drawConnection(ViewContext& c, D2D1_RECT_F list, float y, fl
         { glyph::power, L"Подключать при запуске", L"Включать VPN при открытии Vinyl", settings.autoConnect, ActAutoConnect },
         { glyph::play, L"Запускать вместе с Windows", L"Появляться в трее сразу после входа", c.autostart, ActAutostart },
         { glyph::globe, L"Поддержка IPv6", L"Использовать IPv6-адреса для приложений", settings.ipv6, ActIpv6 },
-        { glyph::shield, L"Не выпускать трафик мимо VPN", L"Блокировать сеть, пока связь восстанавливается",
-          settings.killSwitch, ActKillSwitch },
+        { glyph::shield, L"Блокировка при обрыве",
+          tunnel ? L"Фильтры Windows действуют до отключения или выхода из Vinyl" : L"Доступна только в режиме «Туннель»",
+          settings.killSwitch && tunnel, tunnel ? ActKillSwitch : ActNone },
     };
     const int count = (int)(sizeof(items) / sizeof(items[0]));
     const D2D1_RECT_F card = D2D1::RectF(left, y, list.left + width, y + p.dp(7.f + 82.f * count + 7.f));
@@ -125,18 +126,50 @@ float SettingsView::drawConnection(ViewContext& c, D2D1_RECT_F list, float y, fl
             w::divider(c.ui, D2D1::RectF(row.left + p.dp(62.f), row.bottom, row.right - p.dp(22.f), row.bottom));
         }
     }
-    return card.bottom + p.dp(28.f);
+    const float networkTop = card.bottom + p.dp(14.f);
+    const D2D1_RECT_F networkCard = D2D1::RectF(left, networkTop, list.left + width, networkTop + p.dp(122.f));
+    w::card(c.ui, networkCard);
+    p.text(L"Выход в интернет", Font::TitleMedium,
+        D2D1::RectF(networkCard.left + p.dp(22.f), networkCard.top + p.dp(14.f), networkCard.right - p.dp(22.f), networkCard.top + p.dp(38.f)),
+        theme::text);
+    const auto networkName = settings.outboundInterface.empty() ? std::wstring(L"Автоматически") : text::wide(settings.outboundInterface);
+    w::secondaryButton(c.ui, D2D1::RectF(networkCard.left + p.dp(18.f), networkCard.top + p.dp(48.f), networkCard.right - p.dp(18.f), networkCard.top + p.dp(90.f)),
+        networkName.c_str(), glyph::globe, ActNetworkInterface);
+    p.text(L"Выберите адаптер, если автоматический выбор не подходит", Font::BodyMedium,
+        D2D1::RectF(networkCard.left + p.dp(22.f), networkCard.top + p.dp(96.f), networkCard.right - p.dp(22.f), networkCard.bottom - p.dp(6.f)), theme::textMuted);
+    return networkCard.bottom + p.dp(28.f);
 }
 
 float SettingsView::drawDns(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
     const float left = sectionIntro(c, list, y, width, L"Приватность",
                                     L"Защищённые", L"DNS-запросы.");
-    const D2D1_RECT_F card = D2D1::RectF(left, y, list.left + width, y + p.dp(124.f));
+    const bool editing = c.editAction == ActCustomDnsField;
+    const bool custom = c.state.settings.dns == RemoteDns::Custom || editing;
+    const D2D1_RECT_F card = D2D1::RectF(left, y, list.left + width, y + p.dp(custom ? 210.f : 124.f));
     w::card(c.ui, card);
     w::segmented(c.ui, D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(18.f),
                                    card.right - p.dp(18.f), card.top + p.dp(68.f)),
-                 { L"Cloudflare", L"Google", L"Quad9" }, static_cast<int>(c.state.settings.dns), ActDnsBase);
+                 { L"Cloudflare", L"Google", L"Quad9", L"Свой" }, editing ? 3 : static_cast<int>(c.state.settings.dns), ActDnsBase);
+    if (custom) {
+        const auto field = D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(82.f),
+                                      card.right - p.dp(18.f), card.top + p.dp(128.f));
+        if (c.editRect) *c.editRect = field;
+        w::field(c.ui, field, L"https://dns.example/dns-query",
+                 editing ? c.editValue : text::wide(c.state.settings.customDnsUrl),
+                 ActCustomDnsField, editing ? &c.editState : nullptr);
+        const float button = w::buttonWidth(p, L"Сохранить", glyph::check, p.dp(40.f));
+        w::primaryButton(c.ui, D2D1::RectF(card.right - p.dp(18.f) - button, card.top + p.dp(143.f),
+                                         card.right - p.dp(18.f), card.top + p.dp(183.f)),
+                         L"Сохранить", glyph::check, ActCustomDnsSave, editing);
+        p.text(L"DNS-запросы через VPN", Font::BodyMedium,
+               D2D1::RectF(card.left + p.dp(20.f), card.top + p.dp(149.f), card.right - button - p.dp(30.f), card.top + p.dp(175.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
+        p.text(L"Enter — сохранить. HTTPS, без логина, ? и #.", Font::LabelSmall,
+               D2D1::RectF(card.left + p.dp(20.f), card.top + p.dp(184.f), card.right - p.dp(18.f), card.bottom - p.dp(7.f)),
+               theme::textMuted, Align::Left, VAlign::Middle);
+        return card.bottom + p.dp(32.f);
+    }
     p.text(glyph::shield, Font::Icon,
            D2D1::RectF(card.left + p.dp(20.f), card.top + p.dp(81.f), card.left + p.dp(40.f), card.top + p.dp(106.f)),
            theme::accentBright, Align::Center, VAlign::Middle);

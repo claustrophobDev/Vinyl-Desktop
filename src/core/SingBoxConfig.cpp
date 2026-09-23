@@ -4,6 +4,8 @@
 #include <set>
 
 #include "core/Text.h"
+#include "core/ProxyUri.h"
+#include "core/Errors.h"
 
 namespace SingBoxConfig {
 namespace {
@@ -15,7 +17,7 @@ const char* kProbeUrl = "https://www.gstatic.com/generate_204";
 const char* kDnsRemote = "dns-remote";
 const char* kDnsLocal = "dns-local";
 
-Json tun(const Settings& settings) {
+Json tun(const Settings& settings, const Ports& ports) {
     // Адрес намеренно не стандартный. 172.19.0.1/30 прошит по умолчанию во всех клиентах
     // на sing-box, и если рядом стоит такой же (Throne, Hiddify), ядро падает с
     // "set ipv4 address: The object already exists" и туннель не поднимается.
@@ -26,6 +28,7 @@ Json tun(const Settings& settings) {
     Json out = Json::object();
     out["type"] = "tun";
     out["tag"] = "vinyl-tun";
+    if (!ports.tunName.empty()) out["interface_name"] = ports.tunName;
     out["address"] = address;
     out["mtu"] = 9000;
     out["auto_route"] = true;
@@ -35,21 +38,21 @@ Json tun(const Settings& settings) {
     return out;
 }
 
-// Режим без прав администратора: ядро поднимает обычный локальный прокси и само
-// прописывает его в настройки винды, а при остановке так же само убирает.
+// Windows меняет Vinyl после готовности API. Само ядро при закрытии безусловно
+// выключало даже чужой прокси, назначенный пользователем уже после подключения.
 Json systemProxy(const Ports& ports) {
     Json out = Json::object();
     out["type"] = "mixed";
     out["tag"] = "vinyl-proxy";
     out["listen"] = "127.0.0.1";
     out["listen_port"] = ports.proxy;
-    out["set_system_proxy"] = true;
+    out["set_system_proxy"] = false;
     return out;
 }
 
 // чем ловим трафик, решает настройка
 Json entryPoint(const Settings& settings, const Ports& ports) {
-    return settings.transport == Transport::Proxy ? systemProxy(ports) : tun(settings);
+    return settings.transport == Transport::Proxy ? systemProxy(ports) : tun(settings, ports);
 }
 
 Json domainRule(const std::vector<std::string>& domains, const char* outbound) {
@@ -202,7 +205,8 @@ std::string buildBlocking(const Settings& settings, const Ports& ports) {
     Json route = Json::object();
     route["rules"] = rules;
     route["final"] = kDirect;
-    route["auto_detect_interface"] = true;
+    if (settings.outboundInterface.empty()) route["auto_detect_interface"] = true;
+    else route["default_interface"] = settings.outboundInterface;
     route["default_domain_resolver"] = resolver;
 
     Json directOut = Json::object();
@@ -224,6 +228,11 @@ std::string buildBlocking(const Settings& settings, const Ports& ports) {
     config["inbounds"] = inbounds;
     config["outbounds"] = outbounds;
     config["route"] = route;
+    if (settings.transport == Transport::Proxy) {
+        // Даже глухой localhost-прокси назначаем Windows только после готовности API.
+        config["experimental"]["clash_api"]["external_controller"] =
+            "127.0.0.1:" + std::to_string(ports.clashApi);
+    }
     return config.dump();
 }
 
@@ -293,10 +302,28 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
     remote["tag"] = kDnsRemote;
     remote["server"] = dnsAddress(settings.dns);
     remote["detour"] = LinkParser::kProxyTag;
+    if (settings.dns == RemoteDns::Custom) {
+        HttpsEndpoint endpoint;
+        if (!HttpsEndpoint::parse(settings.customDnsUrl, endpoint)) {
+            throw LinkError("Некорректный адрес своего DNS. Укажите HTTPS-адрес DoH в настройках");
+        }
+        remote["server"] = endpoint.host;
+        remote["server_port"] = endpoint.port;
+        remote["path"] = endpoint.path;
+        if (!endpoint.ipLiteral) remote["domain_resolver"] = kDnsLocal;
+    }
 
     Json local = Json::object();
     local["type"] = "local";
     local["tag"] = kDnsLocal;
+
+    if (settings.killSwitch && settings.transport == Transport::Tunnel) {
+        // WFP не разрешает свchost обходить защиту. Bootstrap и намеренно прямые
+        // DNS-запросы делает само ядро через DoH к числовому адресу.
+        local["type"] = "https";
+        local["server"] = settings.dns == RemoteDns::Custom ? "1.1.1.1" : dnsAddress(settings.dns);
+        local["detour"] = kDirect;
+    }
 
     Json dnsServers = Json::array();
     dnsServers.push_back(remote);
@@ -416,7 +443,8 @@ std::string build(const Target& target, const Routing& routing, const Settings& 
     // выбраны отдельные сайты. В обоих финал направляем напрямую.
     route["final"] = (viaProxy.empty() && !onlyListed) ? LinkParser::kProxyTag : kDirect;
     // ядро само находит настоящий сетевой интерфейс, иначе его собственный трафик уйдет в свой же туннель
-    route["auto_detect_interface"] = true;
+    if (settings.outboundInterface.empty()) route["auto_detect_interface"] = true;
+    else route["default_interface"] = settings.outboundInterface;
     // strategy тут повторяет dns.strategy: в 1.14 старое поле еще читается, но именно этим
     // ядро решает какие адреса брать при разборе доменов в правилах
     Json resolver = Json::object();

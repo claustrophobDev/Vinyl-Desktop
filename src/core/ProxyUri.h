@@ -27,3 +27,14 @@ struct ProxyUri : Params {
     // ipv6 приходит в квадратных скобках: [::1]:443
     static void splitHostPort(const std::string& s, std::string& host, int& port);
 };
+
+// Адрес своего DoH: отдельный строгий разбор, чтобы пользовательский URL не
+// превращался в неверный server/path или неявно незашифрованный DNS.
+struct HttpsEndpoint {
+    std::string host;
+    int port = 443;
+    std::string path = "/dns-query";
+    std::string url;
+    bool ipLiteral = false;
+    static bool parse(const std::string& value, HttpsEndpoint& out);
+};

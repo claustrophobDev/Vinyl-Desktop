@@ -12,6 +12,7 @@
 #include "core/Clock.h"
 #include "core/Errors.h"
 #include "core/LinkParser.h"
+#include "core/ProxyUri.h"
 #include "core/SingBoxConfig.h"
 #include "core/Text.h"
 #include "data/Storage.h"
@@ -454,7 +455,7 @@ void AppModel::refresh(const std::string& subId, bool quiet) {
         }
         std::string message;
         try {
-            http::Response response = http::get(url, &stopping_);
+            http::Response response = http::get(url, &stopping_, 20000, http::RequestProfile::Subscription);
             if (!response.ok) {
                 message = response.error;
             } else {
@@ -842,8 +843,19 @@ void AppModel::setKillSwitch(bool on) {
         state_.settings.killSwitch = on;
         saveLocked();
     }
-    // переподключаться не надо: защита включается сама в момент обрыва
-    changed();
+    // Фильтры должны действовать ещё до первого обрыва, поэтому новый режим
+    // применяется целиком при следующем подключении.
+    setNeedReconnect(true);
+}
+
+void AppModel::setOutboundInterface(const std::string& name) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.outboundInterface == name) return;
+        state_.settings.outboundInterface = name;
+        saveLocked();
+    }
+    setNeedReconnect(true);
 }
 
 void AppModel::setDns(RemoteDns dns) {
@@ -854,6 +866,23 @@ void AppModel::setDns(RemoteDns dns) {
         saveLocked();
     }
     setNeedReconnect(true);
+}
+
+bool AppModel::setCustomDns(const std::string& url) {
+    HttpsEndpoint endpoint;
+    if (!HttpsEndpoint::parse(url, endpoint)) {
+        say("Укажите адрес вида https://dns.example/dns-query, без логина, ? и #");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.settings.dns == RemoteDns::Custom && state_.settings.customDnsUrl == endpoint.url) return true;
+        state_.settings.customDnsUrl = endpoint.url;
+        state_.settings.dns = RemoteDns::Custom;
+        saveLocked();
+    }
+    setNeedReconnect(true);
+    return true;
 }
 
 void AppModel::setAutoConnect(bool on) {

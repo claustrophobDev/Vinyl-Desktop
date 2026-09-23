@@ -13,6 +13,14 @@ struct Info {
     std::string url;        // куда отправить человека скачивать
 };
 
+enum class Architecture { X64, Arm64 };
+inline constexpr const char* kRepository = "claustrophobDev/Vinyl-Releases";
+inline constexpr const char* kLatestUrl = "https://api.github.com/repos/claustrophobDev/Vinyl-Releases/releases/latest";
+
+// Не предлагаем черновики, предрелизы и релизы без архива для этой Windows.
+// Ссылку строим из проверенного тега: html_url ответа не передаём в ShellExecute.
+Info parseRelease(const std::string& body, const std::string& currentVersion, Architecture architecture);
+
 // currentVersion передает вызывающий: слой сети не обязан знать, кто мы такие
 Info check(const std::string& currentVersion, const std::atomic<bool>* cancel = nullptr);
 

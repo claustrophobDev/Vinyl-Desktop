@@ -1,6 +1,11 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "vpn/Tunnel.h"
 
 #include <wininet.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 
 #include <fstream>
 
@@ -148,13 +153,13 @@ std::string readyGeoDir() {
 
 bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings) {
     if (servers.empty()) {
-        stop();
+        stop(false);
         setState(VpnState::Error, "Сервер не выбран");
         return false;
     }
     const Server& server = servers.front();
     if (!server.unsupported.empty()) {
-        stop();
+        stop(false);
         setState(VpnState::Error, server.unsupported);
         return false;
     }
@@ -172,12 +177,14 @@ bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, c
     // Порты выбираем перед каждым запуском: рядом мог появиться другой клиент,
     // а ядро на занятом порту просто падает и человек видит невнятную ошибку.
     SingBoxConfig::Ports ports;
+    const bool protect = actual.transport == Transport::Tunnel && actual.killSwitch;
+    if (protect) ports.tunName = "Vinyl-" + std::to_string(GetCurrentProcessId());
     ports.clashApi = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
     if (actual.transport == Transport::Proxy) {
         ports.proxy = net::freePort(SingBoxConfig::kProxyPort, SingBoxConfig::kPortRange);
     }
     if (ports.clashApi == 0 || ports.proxy == 0) {
-        stop();
+        stop(false);
         setState(VpnState::Error, "Все порты заняты другими программами");
         return false;
     }
@@ -212,16 +219,25 @@ bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, c
         if (target.group.empty()) target.single = LinkParser::toProxy(server.link);
         config = SingBoxConfig::build(target, routing, actual, ports, readyGeoDir());
     } catch (const std::exception& e) {
-        stop();
+        stop(false);
         setState(VpnState::Error, e.what());
         return false;
     }
 
-    // Прокси в системе пропишет ядро, а вот запомнить, что там было до него, некому:
-    // на рабочих машинах туда прописан корпоративный адрес, и потерять его нельзя.
-    if (actual.transport == Transport::Proxy) sysproxy::remember();
-
-    if (!startWithConfig(config, true)) return false;
+    if (protect) {
+        std::string error;
+        if (!guard_.arm(paths::coreExe(), error)) {
+            guardHeld_.store(guard_.ownsSession());
+            guardHealthy_.store(guard_.active());
+            setState(VpnState::Error, "Не удалось включить защиту трафика. " + error);
+            return false;
+        }
+        guardHeld_.store(true);
+        guardHealthy_.store(true);
+    }
+    if (!startConfig(config, true, ports.clashApi,
+                     actual.transport == Transport::Proxy ? ports.proxy : 0,
+                     protect ? text::wide(ports.tunName) : std::wstring())) return false;
     if (target.group.empty()) {
         applog::line("сервер " + server.host + ":" + std::to_string(server.port));
     } else {
@@ -237,10 +253,11 @@ bool Tunnel::startBlocking(const Settings& settings) {
     SingBoxConfig::Ports ports;
     if (actual.transport == Transport::Proxy) {
         ports.proxy = net::freePort(SingBoxConfig::kProxyPort, SingBoxConfig::kPortRange);
-        if (ports.proxy == 0) return false;
-        sysproxy::remember();
+        ports.clashApi = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
+        if (ports.proxy == 0 || ports.clashApi == 0) return false;
     }
-    if (!startWithConfig(SingBoxConfig::buildBlocking(actual, ports))) return false;
+    if (!startConfig(SingBoxConfig::buildBlocking(actual, ports), actual.transport == Transport::Proxy, ports.clashApi,
+                     actual.transport == Transport::Proxy ? ports.proxy : 0)) return false;
     applog::line("трафик заблокирован до восстановления связи");
     return true;
 }
@@ -262,13 +279,32 @@ bool Tunnel::waitUntilReady() {
 }
 
 bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int apiPort) {
+    // Конфиги проверялки не меняют системный прокси. Владение нельзя угадывать по
+    // JSON: сессию открывает только start()/startBlocking() в режиме Proxy.
+    return startConfig(config, waitForApi, apiPort, 0);
+}
+
+bool Tunnel::startConfig(const std::string& config, bool waitForApi, int apiPort, int proxyPort,
+                         const std::wstring& guardedTun) {
     if (apiPort > 0) apiPort_.store(apiPort);
-    stop();
+    if (!stop(false)) return false;
+    if (ownedProxy_) {
+        setState(VpnState::Error, "Не удалось вернуть прежние настройки прокси. Повторите отключение");
+        return false;
+    }
     stopping_.store(false);
     gracefulStop_.store(false);
     setState(VpnState::Starting, "");
 
     std::string error;
+    if (guardedTun.empty() && guardHeld_.load()) {
+        if (!guard_.disarm(error)) {
+            setState(VpnState::Error, "Не удалось снять предыдущую защиту трафика. " + error);
+            return false;
+        }
+        guardHeld_.store(false);
+        guardHealthy_.store(false);
+    }
     if (!writeConfig(config, error)) {
         setState(VpnState::Error, error);
         return false;
@@ -323,6 +359,17 @@ bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int api
     std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
     mutableLine.push_back(L'\0');
 
+    // Старую сессию уже закончил stop() выше. Сохранять раньше нельзя: её уборка
+    // затёрла бы новый снимок. При ошибке записи ядро не получает право менять сеть.
+    if (proxyPort > 0) {
+        ownedProxy_ = sysproxy::begin(proxyPort);
+        if (!ownedProxy_) {
+            closeProcess();
+            setState(VpnState::Error, "Не удалось сохранить прежние настройки прокси. Подключение отменено");
+            return false;
+        }
+    }
+
     // консоль скрытая, она нужна только чтобы потом послать ctrl+break.
     // группа своя, иначе это событие прилетит и нам
     BOOL ok = CreateProcessW(exe.c_str(), mutableLine.data(), nullptr, nullptr, TRUE,
@@ -332,6 +379,7 @@ bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int api
         DWORD code = GetLastError();
         applog::line("не запустился sing-box, ошибка " + std::to_string(code));
         closeProcess();
+        restoreOwnedProxy();
         setState(VpnState::Error, "Не удалось запустить ядро, ошибка " + std::to_string(code));
         return false;
     }
@@ -342,6 +390,7 @@ bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int api
         TerminateProcess(process_, code);
         CloseHandle(pi.hThread);
         closeProcess();
+        restoreOwnedProxy();
         setState(VpnState::Error, "Не удалось запустить ядро, ошибка " + std::to_string(code));
         return false;
     }
@@ -353,6 +402,7 @@ bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int api
         DWORD code = 1;
         GetExitCodeProcess(process_, &code);
         closeProcess();
+        restoreOwnedProxy();
         const std::string reason = explainCoreError();
         applog::line("ядро сразу вышло с кодом " + std::to_string(code) + ": " + reason);
         setState(VpnState::Error, reason);
@@ -365,14 +415,51 @@ bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int api
             DWORD code = 1;
             GetExitCodeProcess(process_, &code);
             closeProcess();
+            restoreOwnedProxy();
             const std::string reason = explainCoreError();
             applog::line("ядро вышло с кодом " + std::to_string(code) + ": " + reason);
             setState(VpnState::Error, reason);
             return false;
         }
         if (stopping_.load()) return false;
-        // живое, но молчит: туннель мог и подняться, поэтому не рубим, а пишем в лог
-        applog::line("ядро не ответило по api за 8 секунд, считаем что поднялось");
+        // Живой процесс не доказывает, что туннель готов. Останавливаем его обычным
+        // путём, чтобы следующая попытка не получила занятый порт или старый адаптер.
+        applog::line("ядро не ответило по api за 8 секунд, отменяем подключение");
+        stop(false);
+        setState(VpnState::Error,
+                 "Ядро не подтвердило готовность за 8 секунд. Попробуйте подключиться снова; подробности в журнале");
+        return false;
+    }
+
+    if (ownedProxy_) {
+        if (WaitForSingleObject(process_, 0) != WAIT_TIMEOUT || !sysproxy::activate(ownedProxy_)) {
+            stop();
+            setState(VpnState::Error, ownedProxy_
+                ? "Прокси не включён, прежние настройки не восстановлены. Повторите отключение"
+                : "Не удалось включить прокси. Проверьте настройки Windows и повторите подключение");
+            return false;
+        }
+    }
+
+    if (!guardedTun.empty()) {
+        NET_LUID luid{};
+        MIB_IF_ROW2 row{};
+        const NETIO_STATUS found = ConvertInterfaceAliasToLuid(guardedTun.c_str(), &luid);
+        row.InterfaceLuid = luid;
+        // Имя задаётся только нашему ядру. Дополнительно проверяем живой Wintun,
+        // чтобы совпадение имени обычного адаптера не стало исключением в защите.
+        const bool ownTun = found == NO_ERROR && GetIfEntry2(&row) == NO_ERROR &&
+            row.OperStatus == IfOperStatusUp && guardedTun == row.Alias &&
+            text::lowerW(row.Description).find(L"wintun") != std::wstring::npos;
+        if (!ownTun || !guard_.allowInterface(luid.Value, error) || !guard_.active()) {
+            stop(false);
+            guardHealthy_.store(guard_.active());
+            setState(VpnState::Error, "Туннель не подтверждён для защиты трафика. " + error +
+                (guardHealthy_.load() ? " Фильтры защиты остаются включены до отключения Vinyl"
+                                      : " Состояние защиты Windows не подтверждено. Повторите подключение или отключитесь"));
+            return false;
+        }
+        guardHealthy_.store(true);
     }
 
     applog::line("ядро поднялось");
@@ -381,7 +468,7 @@ bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int api
     try {
         watcher_ = std::thread(&Tunnel::watch, this);
     } catch (const std::exception&) {
-        stop();
+        stop(false);
         setState(VpnState::Error, "Не удалось запустить наблюдение за ядром");
         return false;
     }
@@ -392,10 +479,19 @@ void Tunnel::watch() {
     if (!process_) return;
     // stop() должен завершаться даже если Windows не смогла прибить процесс.
     // Дескриптор остается открыт до join(), поэтому ожидание не гоняется с closeProcess().
+    ULONGLONG checkedGuard = GetTickCount64();
     while (!stopping_.load()) {
         DWORD result = WaitForSingleObject(process_, 100);
         if (result == WAIT_OBJECT_0) break;
         if (result != WAIT_TIMEOUT) return;
+        if (guardHeld_.load() && GetTickCount64() - checkedGuard >= 1000) {
+            checkedGuard = GetTickCount64();
+            if (!guard_.active()) {
+                guardHealthy_.store(false);
+                setState(VpnState::Error, "Windows не подтвердила наличие фильтров защиты. Проверьте службу BFE и повторите подключение");
+                return;
+            }
+        }
     }
     if (stopping_.load()) return;
 
@@ -403,6 +499,19 @@ void Tunnel::watch() {
     DWORD code = 1;
     GetExitCodeProcess(process_, &code);
     applog::line("ядро неожиданно завершилось, код " + std::to_string(code));
+    if (guardHeld_.load()) {
+        std::string error;
+        const bool blocked = guard_.block(error);
+        guardHealthy_.store(blocked && guard_.active());
+        if (!guardHealthy_.load()) {
+            applog::line("не удалось подтвердить защиту после обрыва: " + error);
+            setState(VpnState::Error, "Ядро остановилось. Защита трафика не подтверждена: " + error);
+            return;
+        }
+    }
+    // Здесь нельзя звать stop(): он ждёт этот же watcher. Настройки возвращаем
+    // отдельно и до Error, чтобы UI не начал retry поверх старого снимка.
+    restoreOwnedProxy();
     setState(VpnState::Error, "Ядро остановилось само, смотри data\\core.log");
 }
 
@@ -428,7 +537,16 @@ void Tunnel::releaseConsole() {
     FreeConsole();
 }
 
-void Tunnel::stop() {
+bool Tunnel::stop(bool releaseGuard) {
+    if (!releaseGuard && guardHeld_.load()) {
+        std::string error;
+        if (!guard_.block(error)) {
+            guardHealthy_.store(false);
+            setState(VpnState::Error, "Не удалось подготовить защиту к перезапуску. " + error);
+            return false;
+        }
+        guardHealthy_.store(true);
+    }
     stopping_.store(true);
 
     if (process_ && WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
@@ -449,9 +567,36 @@ void Tunnel::stop() {
     if (watcher_.joinable()) watcher_.join();
 
     closeProcess();
+    restoreOwnedProxy();
+    if (releaseGuard) {
+        std::string error;
+        if (!guard_.disarm(error)) {
+            setState(VpnState::Error, "Ядро остановлено, но защиту трафика снять не удалось. Повторите отключение. " + error);
+            return false;
+        }
+        guardHeld_.store(false);
+        guardHealthy_.store(false);
+    }
+    if (ownedProxy_) {
+        setState(VpnState::Error,
+                 "Ядро остановлено, но настройки прокси не восстановлены. Повторная попытка подключения повторит восстановление");
+        return false;
+    }
     if (state_.load() != VpnState::Stopped) {
         applog::line("ядро остановлено");
         setState(VpnState::Stopped, "");
+    }
+    return true;
+}
+
+void Tunnel::restoreOwnedProxy() {
+    if (!ownedProxy_) return;
+    if (!sysproxy::restore(ownedProxy_)) {
+        // Снимок остаётся на диске для следующей попытки. Не выдаём ошибку записи
+        // реестра за успешное восстановление и не забываем владение до stop().
+        applog::line("не удалось вернуть системный прокси, повторим восстановление при остановке");
+    } else {
+        ownedProxy_ = {};
     }
 }
 

@@ -60,6 +60,9 @@ struct ViewContext {
     bool appsLoading;
     float pointerX = 0.f;
     float pointerY = 0.f;
+    bool checkingConnection = false;
+    size_t connectionCheckCount = 0;
+    bool canStopRecovery = false;
 };
 
 inline std::wstring statusText(VpnState vpn) {

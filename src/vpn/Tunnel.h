@@ -11,6 +11,8 @@
 
 #include "core/SingBoxConfig.h"
 #include "data/Models.h"
+#include "vpn/SystemProxy.h"
+#include "vpn/TrafficGuard.h"
 
 enum class VpnState { Stopped, Starting, Running, Stopping, Error };
 
@@ -40,7 +42,11 @@ public:
     // Для конфигов без api (глухой туннель, тесты) его надо выключать, иначе ждем впустую.
     // apiPort нужен только вместе с waitForApi: по нему и стучимся
     bool startWithConfig(const std::string& config, bool waitForApi = false, int apiPort = 0);
-    void stop();
+    // Внутренний перезапуск сохраняет WFP; явное отключение снимает свои фильтры.
+    bool stop(bool releaseGuard = true);
+    // Кеш владения для UI, без синхронных запросов к BFE на каждом кадре.
+    bool hasTrafficGuard() const { return guardHeld_.load(); }
+    bool trafficGuardVerified() const { return guardHealthy_.load(); }
 
     VpnState state() const { return state_.load(); }
 
@@ -51,6 +57,9 @@ public:
     bool stoppedGracefully() const { return gracefulStop_.load(); }
 
 private:
+    bool startConfig(const std::string& config, bool waitForApi, int apiPort, int proxyPort,
+                     const std::wstring& guardedTun = {});
+    void restoreOwnedProxy();
     void setState(VpnState state, const std::string& message);
     void watch();
     // ждет, пока ядро действительно поднимется: живой процесс это еще не туннель
@@ -73,4 +82,10 @@ private:
     std::thread watcher_;
     std::atomic<bool> stopping_{ false };
     std::atomic<bool> gracefulStop_{ false };
+    // start пишет до создания watcher, stop читает после join; сам watcher только
+    // восстанавливает свою сессию до уведомления UI об ошибке.
+    sysproxy::Session ownedProxy_;
+    TrafficGuard guard_;
+    std::atomic<bool> guardHeld_{false};
+    std::atomic<bool> guardHealthy_{false};
 };

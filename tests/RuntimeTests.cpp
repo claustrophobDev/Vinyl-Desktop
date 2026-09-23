@@ -13,6 +13,7 @@
 #include "app/AppModel.h"
 #include "app/Paths.h"
 #include "core/LinkParser.h"
+#include "core/Text.h"
 #include "data/Storage.h"
 #include "net/Http.h"
 #include "net/Ping.h"
@@ -100,6 +101,144 @@ std::string response(const std::string& body, const std::string& title = "Test",
            "\r\nprofile-title: " + title + "\r\nsubscription-userinfo: " + userInfo + "\r\n\r\n" + body;
 }
 
+// Проверяем только наличие заголовков: реальные HWID и имя машины не попадают
+// ни в диагностический вывод теста, ни в ответ локального сервера.
+int deviceHeaderMask(const std::string& request) {
+    const std::string lower = text::lower(request);
+    int mask = 0;
+    if (lower.find("\r\nx-hwid:") != std::string::npos) mask |= 1;
+    if (lower.find("\r\nx-device-os:") != std::string::npos) mask |= 2;
+    if (lower.find("\r\nx-ver-os:") != std::string::npos) mask |= 4;
+    if (lower.find("\r\nx-device-model:") != std::string::npos) mask |= 8;
+    return mask;
+}
+
+std::string redirectResponse(int status, const std::string& location) {
+    return "HTTP/1.1 " + std::to_string(status) + " Redirect\r\nConnection: close\r\nLocation: " +
+           location + "\r\nContent-Length: 0\r\n\r\n";
+}
+
+void testRedirectPolicy() {
+    using http::RequestProfile;
+    const auto relative = http::resolveRedirect("https://EXAMPLE.test:443/a/b?old=1",
+                                               "../final?token=a%2Fb#title", RequestProfile::Subscription);
+    check(relative.allowed && relative.profile == RequestProfile::Subscription,
+          "relative redirect retains subscription profile on same origin");
+    check(relative.url.find("/final?token=a%2Fb") != std::string::npos && relative.url.find('#') == std::string::npos,
+          "relative redirect resolves parent path and preserves encoded query without fragment");
+    const auto same = http::resolveRedirect("https://EXAMPLE.test:443/start", "https://example.test/end",
+                                           RequestProfile::Subscription);
+    check(same.allowed && same.profile == RequestProfile::Subscription,
+          "origin uses normalized hostname and effective default port");
+    const auto dotted = http::resolveRedirect("https://example.test./start", "https://EXAMPLE.test/end",
+                                             RequestProfile::Subscription);
+    check(dotted.allowed && dotted.profile == RequestProfile::Subscription, "DNS trailing dot is normalized");
+    for (const std::string& target : { "https://other.test/end", "https://example.test:8443/end", "//other.test/end" }) {
+        const auto cross = http::resolveRedirect("https://example.test/start", target, RequestProfile::Subscription);
+        check(cross.allowed && cross.profile == RequestProfile::General,
+              "hostname or port change removes subscription device headers");
+    }
+    const auto upgrade = http::resolveRedirect("http://example.test/start", "https://example.test/end",
+                                              RequestProfile::Subscription);
+    check(upgrade.allowed && upgrade.profile == RequestProfile::General, "scheme change removes device headers");
+    for (const auto profile : { RequestProfile::General, RequestProfile::Subscription }) {
+        const auto down = http::resolveRedirect("https://example.test/start", "http://example.test/end", profile);
+        check(!down.allowed && !down.error.empty(), "HTTPS downgrade is rejected for both profiles");
+    }
+    const auto returned = http::resolveRedirect("https://other.test/start", "https://example.test/end",
+                                               RequestProfile::General);
+    check(returned.allowed && returned.profile == RequestProfile::General, "return to original host never restores device headers");
+    const auto query = http::resolveRedirect("https://example.test/path?old=1", "?next=2", RequestProfile::General);
+    check(query.allowed && query.url == "https://example.test/path?next=2", "query-only redirect replaces query");
+    const auto emptyPath = http::resolveRedirect("https://example.test/start", "https://example.test?token=1", RequestProfile::Subscription);
+    check(emptyPath.allowed && emptyPath.url == "https://example.test/?token=1" && emptyPath.profile == RequestProfile::Subscription,
+          "absolute redirect with query and empty path preserves origin and query");
+    const std::string longQuery = "?token=" + std::string(4000, 'a');
+    const auto longUrl = http::resolveRedirect("https://example.test/path", longQuery, RequestProfile::General);
+    check(longUrl.allowed && longUrl.url == "https://example.test/path" + longQuery, "redirect preserves long subscription token");
+    for (const std::string& invalid : { "", "file:///local", "javascript:alert(1)", "https://user:pass@example.test/",
+                                       "https://example.test/\r\nx-hwid: injected", "\\\\other.test/path" }) {
+        const auto rejected = http::resolveRedirect("https://example.test/start", invalid, RequestProfile::Subscription);
+        check(!rejected.allowed && !rejected.error.empty(), "invalid redirect target is rejected without network access");
+    }
+}
+
+void testHttpRedirects() {
+    using http::RequestProfile;
+    for (const int status : { 301, 302, 303, 307, 308 }) {
+        std::atomic<int> hits{ 0 };
+        LocalServer server([&](const std::string& request) {
+            hits.fetch_add(1);
+            if (request.starts_with("GET /a/start ")) return redirectResponse(status, "../final?value=a%2Fb#title");
+            const bool target = request.starts_with("GET /final?value=a%2Fb ");
+            return response(target ? std::to_string(deviceHeaderMask(request)) : "wrong path", "Final title");
+        });
+        const auto result = http::get(server.url() + "/a/start", nullptr, 2000, RequestProfile::Subscription);
+        check(result.ok && result.body == "15" && hits.load() == 2, "all redirect statuses resolve relative Location with same-origin headers");
+        const auto title = result.headers.find("profile-title");
+        check(title != result.headers.end() && title->second == "Final title", "subscription metadata comes from final response");
+    }
+    {
+        std::string originalUrl;
+        std::atomic<int> originalMask{ -1 }, foreignMask{ -1 };
+        LocalServer foreign([&](const std::string& request) {
+            foreignMask.store(deviceHeaderMask(request));
+            return redirectResponse(308, originalUrl + "/return");
+        });
+        LocalServer original([&](const std::string& request) {
+            if (request.starts_with("GET /start ")) {
+                originalMask.store(deviceHeaderMask(request));
+                return redirectResponse(302, foreign.url() + "/hop");
+            }
+            return response(std::to_string(deviceHeaderMask(request)));
+        });
+        originalUrl = original.url();
+        const auto result = http::get(originalUrl + "/start", nullptr, 2000, RequestProfile::Subscription);
+        check(result.ok && result.body == "0" && originalMask.load() == 15 && foreignMask.load() == 0,
+              "cross-origin redirect strips identifiers permanently for A to B to A chain");
+        const auto general = http::get(originalUrl + "/start", nullptr, 2000);
+        check(general.ok && general.body == "0" && originalMask.load() == 0 && foreignMask.load() == 0,
+              "general redirect chain never sends device identifiers");
+    }
+    {
+        std::atomic<int> hits{ 0 };
+        LocalServer loop([&](const std::string&) { hits.fetch_add(1); return redirectResponse(302, "/loop"); });
+        const auto result = http::get(loop.url() + "/loop", nullptr, 2000);
+        check(!result.ok && !result.error.empty() && hits.load() == http::kMaxRedirects + 1,
+              "redirect loop stops at a bounded hop count");
+    }
+    {
+        LocalServer missing([](const std::string&) {
+            return std::string("HTTP/1.1 302 Redirect\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        });
+        const auto result = http::get(missing.url(), nullptr, 2000);
+        check(!result.ok && result.body.empty() && !result.error.empty(), "redirect without Location fails clearly");
+    }
+    {
+        std::atomic<int> hits{ 0 };
+        LocalServer slow([&](const std::string&) {
+            const int visit = hits.fetch_add(1);
+            std::this_thread::sleep_for(180ms);
+            return visit == 0 ? redirectResponse(302, "/second") : response("late");
+        });
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = http::get(slow.url() + "/first", nullptr, 280);
+        check(!result.ok && hits.load() == 2 && std::chrono::steady_clock::now() - start < 600ms,
+              "redirect hops share one total deadline instead of resetting timeout");
+    }
+    {
+        std::atomic<bool> cancelled{ false };
+        std::atomic<int> hits{ 0 };
+        LocalServer source([&](const std::string&) {
+            hits.fetch_add(1);
+            cancelled.store(true);
+            return redirectResponse(307, "/must-not-request");
+        });
+        const auto result = http::get(source.url(), &cancelled, 2000);
+        check(!result.ok && hits.load() == 1 && !result.error.empty(), "cancelled redirect never starts next hop");
+    }
+}
+
 bool serializable(const AppState& state) {
     try {
         Storage::toJson(state);
@@ -159,7 +298,9 @@ void testStaleRefresh() {
     check(Storage::save(AppState{}), "reset state before stale refresh");
     const std::string link = "trojan://password@127.0.0.1:443#Local";
     std::atomic<int> hits{ 0 };
-    LocalServer server([&](const std::string&) {
+    std::atomic<int> headerMask{ 0 };
+    LocalServer server([&](const std::string& request) {
+        headerMask.store(deviceHeaderMask(request));
         hits.fetch_add(1);
         return response(link);
     });
@@ -169,6 +310,7 @@ void testStaleRefresh() {
         model.load();
         model.addFromText(server.url() + "/subscription");
         check(waitFor([&] { return hits.load() >= 1 && model.refreshing().empty(); }), "subscription fetched on import");
+        check(headerMask.load() == 15, "subscription import opts in to device headers for HWID panels");
         const int afterImport = hits.load();
         model.refreshStale();
         std::this_thread::sleep_for(150ms);
@@ -192,6 +334,7 @@ void testStaleRefresh() {
         model.refreshStale();
         check(waitFor([&] { return hits.load() > before; }), "stale subscription refreshed by itself");
         check(waitFor([&] { return model.refreshing().empty(); }), "background refresh completes");
+        check(headerMask.load() == 15, "subscription background refresh retains HWID compatibility");
         check(messages == 0, "background refresh stays silent");
         model.stop();
     }
@@ -327,6 +470,20 @@ void testHttp() {
     std::atomic<bool> cancelled{true};
     check(!http::get("http://127.0.0.1", &cancelled).ok, "cancel before request");
     {
+        LocalServer server([](const std::string& request) {
+            return response(std::to_string(deviceHeaderMask(request)));
+        });
+        auto general = http::get(server.url() + "/version");
+        check(general.ok && general.body == "0", "ordinary GET carries no device headers");
+        auto subscription = http::get(server.url() + "/subscription", nullptr, 20000,
+                                      http::RequestProfile::Subscription);
+        check(subscription.ok && subscription.body == "15", "subscription explicitly includes HWID panel headers");
+        // Сессия WinHTTP общая. Даже после подписки служебные запросы не должны
+        // наследовать идентификаторы с предыдущего запроса.
+        auto later = http::get(server.url() + "/update", nullptr, 20000, http::RequestProfile::General);
+        check(later.ok && later.body == "0", "general request after subscription does not inherit device headers");
+    }
+    {
         std::string request;
         LocalServer server([&](const std::string& value) { request = value; return response("hello"); });
         const std::string token(4000, 'a');
@@ -379,11 +536,18 @@ void testModel() {
         check(messages == 1 && model.state().routing.directDomains.size() == 1, "duplicate leaves state intact");
         model.setIpv6(true);
         model.setDns(RemoteDns::Quad9);
+        model.setNeedReconnect(false);
+        check(model.setCustomDns("https://dns.example:8443/profile"), "valid custom DoH address accepted");
+        check(model.state().settings.dns == RemoteDns::Custom && model.needReconnect(), "custom DoH selects custom resolver and requires reconnect");
+        check(!model.setCustomDns("http://dns.example/profile"), "unencrypted custom DNS rejected");
+        check(model.state().settings.customDnsUrl == "https://dns.example:8443/profile" && model.state().settings.dns == RemoteDns::Custom,
+              "invalid custom DNS does not replace previous settings");
         model.setAutoConnect(true);
         model.stop();
         auto saved = Storage::load();
-        check(saved.settings.ipv6 && saved.settings.dns == RemoteDns::Quad9 && saved.settings.autoConnect,
+        check(saved.settings.ipv6 && saved.settings.dns == RemoteDns::Custom && saved.settings.autoConnect,
               "shutdown flushes pending settings");
+        check(saved.settings.customDnsUrl == "https://dns.example:8443/profile", "custom DNS address survives save and reload");
         check(saved.routing.directDomains.size() == 1, "shutdown flushes domains");
     }
     check(Storage::save(AppState{}), "reset isolated state");
@@ -424,6 +588,8 @@ void testModel() {
 int main() {
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
+    testRedirectPolicy();
+    testHttpRedirects();
     testHttp();
     testModel();
     testImportPersistence();

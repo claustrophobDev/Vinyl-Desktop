@@ -26,7 +26,7 @@ enum Action {
     ActAppSearch,
     ActAppsRefresh,
     ActAppPick,          // выбрать .exe через проводник
-    ActDnsBase = 60,     // +0..2
+    ActDnsBase = 60,     // +0..3
     ActIpv6 = 64,
     ActAutoConnect,
     ActAutostart,
@@ -44,6 +44,10 @@ enum Action {
     ActSiteModeBase = 92,    // +0..1 список сайтов: мимо VPN или только через VPN
     ActExportState = 94,     // сохранить настройки в файл
     ActImportState,          // и восстановить из файла
+    ActDiagnostics,
+    ActCustomDnsField,
+    ActCustomDnsSave,
+    ActNetworkInterface,
 
     ActServerBase = 0x1000000,
     ActServerDelete = 0x2000000,
@@ -56,7 +60,7 @@ enum Action {
 };
 
 static_assert(ActBypassBanks > ActModeBase + 2);
-static_assert(ActIpv6 > ActDnsBase + 2);
+static_assert(ActIpv6 > ActDnsBase + 3);
 static_assert(ActPaste > ActNavBase + 4);
 static_assert(ActServerBase > ActTransportBase + 1);
 static_assert(ActUseProxyMode > ActSortBase + 3);

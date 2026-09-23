@@ -6,8 +6,9 @@
 # Версию берем из src\app\Install.h, чтобы она была в одном месте.
 
 param(
-    [string]$Build = "build-release",
+    [string]$Build = "",
     [string]$Deps = "E:\dev\deps",
+    [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64',
     [switch]$NoBuild,   # не пересобирать, взять что уже лежит
     [switch]$NoZip,
     [switch]$NoSign,    # собрать без подписи
@@ -18,8 +19,57 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$Architecture = $Architecture.ToLowerInvariant()
 $root = Split-Path -Parent $PSScriptRoot
+
+# Отказываемся от упаковки до сборки, удаления старого архива и любых записей.
+& (Join-Path $PSScriptRoot "check-release.ps1") -Root $root
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Set-Location $root
+if ([string]::IsNullOrWhiteSpace($Build)) {
+    $Build = if ($Architecture -eq 'arm64') { 'build-arm64' } else { 'build-release' }
+}
+$coreArchitecture = if ($Architecture -eq 'arm64') { 'arm64' } else { 'amd64' }
+
+function Resolve-RemovalDirectory([string]$Path) {
+    $workspace = (Resolve-Path -LiteralPath $root).ProviderPath.TrimEnd('\', '/')
+    $target = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('\', '/')
+    if (-not $target.StartsWith($workspace + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Удаление разрешено только для подпапки проекта: $target"
+    }
+    # Resolve-Path нормализует .., но не раскрывает junction. Проверяем весь путь,
+    # чтобы build-ссылка или ссылка в её родителе не уводила удаление из проекта.
+    $ancestor = Get-Item -LiteralPath $target -Force
+    while ($ancestor.FullName.TrimEnd('\', '/') -ne $workspace) {
+        if (-not $ancestor.PSIsContainer -or $ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Нельзя рекурсивно удалять путь через ссылку: $($ancestor.FullName)"
+        }
+        $ancestor = $ancestor.Parent
+        if ($null -eq $ancestor) { throw "Не удалось проверить путь удаления: $target" }
+    }
+    return $target
+}
+
+function Assert-BinaryArchitecture([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Нет файла: $Path" }
+    $stream = [IO.File]::OpenRead($Path)
+    $reader = New-Object IO.BinaryReader($stream)
+    try {
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) { throw "Не PE-файл: $Path" }
+        $stream.Position = 0x3C
+        $offset = $reader.ReadUInt32()
+        if ($offset -gt $stream.Length - 6) { throw "Повреждён PE-заголовок: $Path" }
+        $stream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "Не найден PE-заголовок: $Path" }
+        $machine = $reader.ReadUInt16()
+        $expected = if ($Architecture -eq 'arm64') { 0xAA64 } else { 0x8664 }
+        if ($machine -ne $expected) {
+            throw ("Архитектура файла {0} (0x{1:X4}) не совпадает с {2}. Упаковка остановлена." -f $Path, $machine, $Architecture)
+        }
+    } finally {
+        $reader.Dispose()
+    }
+}
 
 # --- версия ---
 $header = Get-Content "src\app\Install.h" -Raw
@@ -29,52 +79,33 @@ if ($header -match 'kVersion\s*=\s*"([^"]+)"') {
     Write-Host "не нашел версию в src\app\Install.h"
     exit 1
 }
-Write-Host "версия $version"
+Write-Host "версия $version, архитектура $Architecture"
 
 # --- сборка ---
 # манифест обычный: права программа просит сама, только когда включают туннель
 if (-not $NoBuild) {
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (-not (Test-Path $vswhere)) {
-        Write-Host "не нашел vswhere, запусти из Developer PowerShell или собери сам"
-        exit 1
-    }
-    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-    if (-not (Test-Path $vcvars)) {
-        Write-Host "не нашел vcvars64.bat"
-        exit 1
-    }
-
-    # генератор задаем явно: по умолчанию берется Visual Studio, а он раскладывает exe
-    # по подпапкам конфигурации и лезет со своим манифестом
-    if (Test-Path "$Build\CMakeCache.txt") {
-        $cache = Get-Content "$Build\CMakeCache.txt" -Raw
-        if ($cache -notmatch 'CMAKE_GENERATOR:INTERNAL=NMake Makefiles') {
-            Remove-Item $Build -Recurse -Force
-        }
-    }
-
-    $cmd = "call `"$vcvars`" >nul 2>&1 && cmake -S . -B $Build -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=Release -DVINYL_REQUIRE_ADMIN=OFF -DVINYL_DEPS_DIR=`"$($Deps -replace '\\','/')`" && cmake --build $Build"
-    cmd /c $cmd
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "сборка упала"
-        exit 1
-    }
+    & (Join-Path $PSScriptRoot 'build.ps1') -Architecture $Architecture -Build $Build -Deps $Deps
 }
 
 $exe = Join-Path $Build "vinyl.exe"
 $uninstall = Join-Path $Build "uninstall.exe"
-foreach ($file in @($exe, $uninstall)) {
-    if (-not (Test-Path $file)) {
-        Write-Host "нет файла: $file"
-        exit 1
-    }
+$coreDirectory = Join-Path $Deps "sing-box-1.14.0-windows-$coreArchitecture"
+$singbox = Join-Path $coreDirectory 'sing-box.exe'
+$wintun = Join-Path $Deps "wintun\bin\$coreArchitecture\wintun.dll"
+# Даже с -NoBuild нельзя выдать x64-бинарник за ARM64 или положить к нему чужой драйвер.
+foreach ($file in @($exe, $uninstall, $singbox, $wintun)) {
+    Assert-BinaryArchitecture $file
 }
 
 # --- раскладываем папку ---
-$out = "outputs\Vinyl-$version"
-if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+$packageName = "Vinyl-$version"
+if ($Architecture -eq 'arm64') { $packageName += '-arm64' }
+$out = Join-Path 'outputs' $packageName
+if (Test-Path -LiteralPath 'outputs') { $null = Resolve-RemovalDirectory 'outputs' }
+if (Test-Path -LiteralPath $out) {
+    $outputToRemove = Resolve-RemovalDirectory $out
+    Remove-Item -LiteralPath $outputToRemove -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $out "core") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $out "data") | Out-Null
@@ -82,13 +113,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $out "data") | Out-Null
 Copy-Item $exe $out
 Copy-Item $uninstall $out
 
-$singbox = Join-Path $Deps "sing-box-1.14.0-windows-amd64\sing-box.exe"
-$wintun = Join-Path $Deps "wintun\bin\amd64\wintun.dll"
 foreach ($file in @($singbox, $wintun)) {
-    if (-not (Test-Path $file)) {
-        Write-Host "нет зависимости: $file"
-        exit 1
-    }
     Copy-Item $file (Join-Path $out "core")
 }
 
@@ -138,7 +163,7 @@ Copy-Item "LICENSE" (Join-Path $out "LICENSE.txt") -Force
 Copy-Item "THIRD-PARTY-NOTICES.md" $out -Force
 
 $licSources = @(
-    @{ name = "sing-box-LICENSE.txt";       path = Join-Path $Deps "sing-box-1.14.0-windows-amd64\LICENSE" },
+    @{ name = "sing-box-LICENSE.txt";       path = Join-Path $coreDirectory "LICENSE" },
     @{ name = "wintun-LICENSE.txt";         path = Join-Path $Deps "wintun\LICENSE.txt" },
     @{ name = "nlohmann-json-LICENSE.txt";  path = Join-Path $Deps "licenses\nlohmann-json-LICENSE.txt" }
 )
@@ -220,8 +245,8 @@ if (-not $NoSign) {
 
 # --- архив ---
 if (-not $NoZip) {
-    $zip = "outputs\Vinyl-$version.zip"
-    if (Test-Path $zip) { Remove-Item $zip -Force }
+    $zip = "$out.zip"
+    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Compress-Archive -Path $out -DestinationPath $zip
 }
 
@@ -232,8 +257,8 @@ Get-ChildItem $out -Recurse -File | ForEach-Object {
     "  " + $_.FullName.Substring((Resolve-Path $out).Path.Length + 1)
 }
 if (-not $NoZip) {
-    $zipSize = (Get-Item "outputs\Vinyl-$version.zip").Length / 1MB
+    $zipSize = (Get-Item -LiteralPath $zip).Length / 1MB
     Write-Host ""
-    Write-Host ("архив: outputs\Vinyl-$version.zip  ({0:N0} МБ)" -f $zipSize)
+    Write-Host ("архив: $zip  ({0:N0} МБ)" -f $zipSize)
 }
 

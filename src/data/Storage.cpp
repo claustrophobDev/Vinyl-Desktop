@@ -100,6 +100,8 @@ std::string toJson(const AppState& state) {
     settings["sort"] = serverSortKey(state.settings.sort);
     settings["ipv6"] = state.settings.ipv6;
     settings["dns"] = dnsKey(state.settings.dns);
+    settings["customDnsUrl"] = state.settings.customDnsUrl;
+    settings["outboundInterface"] = state.settings.outboundInterface;
     settings["autoConnect"] = state.settings.autoConnect;
     settings["killSwitch"] = state.settings.killSwitch;
     root["settings"] = settings;
@@ -177,6 +179,8 @@ AppState fromJson(const std::string& text) {
         serverSortFromKey(str(s, "sort"), state.settings.sort);
         state.settings.ipv6 = boolean(s, "ipv6", false);
         dnsFromKey(str(s, "dns"), state.settings.dns);
+        state.settings.customDnsUrl = str(s, "customDnsUrl");
+        state.settings.outboundInterface = str(s, "outboundInterface");
         state.settings.autoConnect = boolean(s, "autoConnect", false);
         state.settings.killSwitch = boolean(s, "killSwitch", false);
     }
