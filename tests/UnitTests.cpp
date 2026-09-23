@@ -19,6 +19,7 @@
 #include "net/Whoami.h"
 #include "ui/Format.h"
 #include "vpn/SystemProxy.h"
+#include "ui/Pace.h"
 #include "ui/TextInput.h"
 #include "ui/Tray.h"
 
@@ -1592,6 +1593,58 @@ void testSystemProxy() {
     CHECK(rejected);
 }
 
+// --- частота кадров фоновой анимации ---
+
+void testPace() {
+    group("частота кадров пластинки");
+    pace::Window front;
+    EQ((long long)pace::ambientInterval(false, front), 33);
+
+    // закрыто браузером: окно «видимое», но не в фокусе. Раньше тут было 165 кадров
+    pace::Window behind;
+    behind.foreground = false;
+    EQ((long long)pace::ambientInterval(false, behind), 66);
+    CHECK(pace::ambientDraws(behind));
+
+    // пока поднимаемся, крутится быстро — на короткое время можно и чаще
+    EQ((long long)pace::ambientInterval(true, front), 16);
+    EQ((long long)pace::ambientInterval(true, behind), 16);
+
+    // спрятано в трей или свёрнуто: ни кадров, ни проверок — вернут показ и смена размера
+    pace::Window hidden;
+    hidden.visible = false;
+    EQ((long long)pace::ambientInterval(false, hidden), 0);
+    CHECK(!pace::ambientDraws(hidden));
+    pace::Window minimized;
+    minimized.minimized = true;
+    EQ((long long)pace::ambientInterval(true, minimized), 0);
+    CHECK(!pace::ambientDraws(minimized));
+
+    // не видно, но может показаться само: проверяем редко и не рисуем
+    pace::Window locked;
+    locked.occluded = true;
+    EQ((long long)pace::ambientInterval(false, locked), (long long)pace::kRecheckMs);
+    CHECK(!pace::ambientDraws(locked));
+    pace::Window desktop;
+    desktop.cloaked = true;
+    EQ((long long)pace::ambientInterval(true, desktop), (long long)pace::kRecheckMs);
+    CHECK(!pace::ambientDraws(desktop));
+
+    // никакое состояние не возвращает частоту монитора: меньше 16 мс не бывает
+    for (int bits = 0; bits < 32; ++bits) {
+        pace::Window any;
+        any.visible = bits & 1;
+        any.minimized = bits & 2;
+        any.cloaked = bits & 4;
+        any.occluded = bits & 8;
+        any.foreground = bits & 16;
+        for (bool starting : { false, true }) {
+            const unsigned ms = pace::ambientInterval(starting, any);
+            CHECK(ms == 0 || ms >= 16);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1609,6 +1662,7 @@ int main() {
     testWhoami();
     testUpdate();
     testTextInput();
+    testPace();
     testEnv();
     testPreflight();
     testTray();

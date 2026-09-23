@@ -10,6 +10,7 @@
 #include "core/Text.h"
 #include "ui/Clipboard.h"
 #include "ui/Format.h"
+#include "ui/Pace.h"
 
 #include <windowsx.h>
 #include <commctrl.h>
@@ -309,6 +310,11 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
 
+    case WM_ACTIVATE:
+        // в фокусе пластинке обычная частота, за другими окнами хватит половины
+        updateTimer();
+        break;
+
     case WM_SHOWWINDOW:
         if (!w) {
             KillTimer(hwnd_, kTickTimer);
@@ -364,6 +370,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
                 needRedraw = true;
             }
         }
+        if (ambientWanted() && pace::ambientDraws(windowState())) needRedraw = true;
         if (needRedraw) InvalidateRect(hwnd_, nullptr, FALSE);
         updateTimer();
         return 0;
@@ -641,9 +648,10 @@ bool MainWindow::animate() {
     const bool starting = vpn == VpnState::Starting;
     bool moving = ui_.animate(dt, animations_);
 
+    // Угол идёт от настоящего времени, поэтому частота кадров на скорость не влияет.
+    // Кадры для вращения заказывает таймер, а не этот цикл: см. ui/Pace.h.
     if (animations_ && tab_ == Tab::Home && (running || starting)) {
         angle_ = std::fmod(angle_ + dt * (starting ? 90.f : 24.f), 360.f);
-        moving = true;
     }
 
     // экспоненциальное приближение: не зависит от частоты кадров, на 60 и на 165 одинаково
@@ -676,6 +684,22 @@ bool MainWindow::animate() {
     return moving;
 }
 
+bool MainWindow::ambientWanted() const {
+    const VpnState vpn = controller_.snapshot().vpn;
+    return animations_ && tab_ == Tab::Home && (vpn == VpnState::Running || vpn == VpnState::Starting);
+}
+
+pace::Window MainWindow::windowState() const {
+    pace::Window window;
+    window.visible = IsWindowVisible(hwnd_) != FALSE;
+    window.minimized = IsIconic(hwnd_) != FALSE;
+    DWORD cloaked = 0;
+    window.cloaked = SUCCEEDED(DwmGetWindowAttribute(hwnd_, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+    window.occluded = painter_.occluded();
+    window.foreground = GetForegroundWindow() == hwnd_;
+    return window;
+}
+
 void MainWindow::updateTimer() {
     // Таймер остался только для редких дел. Анимацию гонит цикл кадров в render(),
     // потому что WM_TIMER выше 64 кадров не умеет и его вытесняет колесико мыши.
@@ -683,8 +707,14 @@ void MainWindow::updateTimer() {
     if (!destroying_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
         if ((tab_ == Tab::Home || tab_ == Tab::Connections) && controller_.snapshot().vpn == VpnState::Running) interval = 1000;
         if (editTarget_ != EditTarget::None) interval = 100;   // мигание каретки
-        std::lock_guard<std::mutex> lock(toastMutex_);
-        if (!toast_.empty()) interval = 100;
+        {
+            std::lock_guard<std::mutex> lock(toastMutex_);
+            if (!toast_.empty()) interval = 100;
+        }
+        if (ambientWanted()) {
+            const unsigned ambient = pace::ambientInterval(controller_.snapshot().vpn == VpnState::Starting, windowState());
+            if (ambient != 0 && (interval == 0 || ambient < interval)) interval = ambient;
+        }
     }
     if (interval == timerInterval_) return;
     KillTimer(hwnd_, kTickTimer);

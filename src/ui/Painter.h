@@ -46,6 +46,10 @@ public:
     void resize(UINT width, UINT height);
     void setDpi(UINT dpi);
     bool ready() const { return rt_ != nullptr; }
+    // Окно есть, но его не видно: экран заблокирован или погас. Рисовать туда незачем.
+    bool occluded() const {
+        return windowTarget_ && (windowTarget_->CheckWindowState() & D2D1_WINDOW_STATE_OCCLUDED) != 0;
+    }
 
     void begin(const D2D1_COLOR_F& clear);
     // false значит цель потерялась и надо пересоздать

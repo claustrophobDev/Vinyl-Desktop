@@ -14,6 +14,7 @@
 #include "app/Env.h"
 #include "app/Processes.h"
 #include "ui/Actions.h"
+#include "ui/Pace.h"
 #include "ui/Painter.h"
 #include "ui/TextInput.h"
 #include "ui/Tray.h"
@@ -70,6 +71,9 @@ private:
     // продвигает анимации на прошедшее время, true если нужен следующий кадр
     bool animate();
     void updateTimer();
+    // крутится ли пластинка и видно ли окно, чтобы решить, как часто её рисовать
+    bool ambientWanted() const;
+    pace::Window windowState() const;
     void updateMotion();
     void pasteFromClipboard();
     void copyLog();
