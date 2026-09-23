@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Vinyl" version="1.11.0.0" processorArchitecture="@VINYL_MANIFEST_ARCH@"/>
+  <assemblyIdentity type="win32" name="Vinyl" version="1.11.1.0" processorArchitecture="@VINYL_MANIFEST_ARCH@"/>
 
   <!-- keep this file ascii only, mt.exe is picky about it -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
