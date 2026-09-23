@@ -36,11 +36,11 @@ static const wchar_t* kClassName = L"VinylMainWindow";
 static const UINT WM_VINYL_TRAY = WM_APP + 1;
 static const UINT WM_VINYL_STATE = WM_APP + 2;
 static const UINT WM_VINYL_MODEL = WM_APP + 3;
-static const UINT WM_VINYL_VPN_DONE = WM_APP + 4;
+// WM_CLOSE прячет окно в трей, а для перезапуска с правами нужно закрыться по-настоящему
+static const UINT WM_VINYL_EXIT = WM_APP + 4;
 static const UINT WM_VINYL_APPS = WM_APP + 5;
 static const UINT WM_VINYL_TOAST = WM_APP + 6;
 static const UINT WM_VINYL_LOG = WM_APP + 7;
-static const UINT WM_VINYL_PREFLIGHT_DONE = WM_APP + 8;
 static const UINT kTickTimer = 1;
 static const UINT kReconnectTimer = 2;
 static const UINT kSubTimer = 3;
@@ -102,7 +102,21 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
         say(message);
         PostMessageW(target, WM_VINYL_MODEL, 0, 0);
     });
-    tunnel_.onState([target](VpnState, const std::string&) { PostMessageW(target, WM_VINYL_STATE, 0, 0); });
+    connection::Callbacks callbacks;
+    // одно сообщение на всё: и ответ фонового потока, и смену состояния ядра
+    callbacks.wake = [target] { PostMessageW(target, WM_VINYL_STATE, 0, 0); };
+    callbacks.changed = [this](const connection::Snapshot& snapshot) { onConnectionChanged(snapshot); };
+    callbacks.retryTimer = [this](unsigned ms) { return SetTimer(hwnd_, kReconnectTimer, ms, nullptr) != 0; };
+    callbacks.cancelTimer = [this] { KillTimer(hwnd_, kReconnectTimer); };
+    callbacks.message = [this](const std::string& message) { say(message); };
+    callbacks.notify = [this](const std::wstring& message) { tray_.notify(L"Vinyl", message); };
+    callbacks.showServers = [this] {
+        refreshCache();
+        setTab(Tab::Servers);
+    };
+    callbacks.requestElevation = [] { return elevation::relaunch(L"--connect"); };
+    callbacks.exitForRelaunch = [target] { PostMessageW(target, WM_VINYL_EXIT, 0, 0); };
+    controller_.callbacks(std::move(callbacks));
 
     applog::line("загружено серверов: " + std::to_string(model_.state().servers.size()));
 
@@ -113,7 +127,7 @@ bool MainWindow::create(HINSTANCE inst, bool autoConnect) {
     updateTrayTip();
 
     AppState state = model_.state();
-    if (autoConnect && state.settings.autoConnect && !state.servers.empty()) toggleVpn();
+    if (autoConnect && state.settings.autoConnect && !state.servers.empty()) controller_.toggle();
 
     // Список серверов у панели живет своей жизнью, а пинги за ночь устаревают.
     // Подтягиваем и то и другое сами, иначе автовыбор берет первый попавшийся сервер.
@@ -132,7 +146,7 @@ void MainWindow::show(int cmdShow) {
 void MainWindow::refreshActiveServer() {
     // Ядро отдает тег участника, а тег у нас — это id сервера. Переводим в имя,
     // чтобы человек видел, куда его сейчас ведет автовыбор.
-    const std::string id = stats_.activeMember();
+    const std::string id = controller_.stats().activeMember();
     if (id.empty() || id == LinkParser::kProxyTag) {
         cachedActive_.clear();
         return;
@@ -142,8 +156,9 @@ void MainWindow::refreshActiveServer() {
 }
 
 void MainWindow::startConnect() {
-    if (vpnBusy_ || vpn_ == VpnState::Running || vpn_ == VpnState::Starting) return;
-    toggleVpn();
+    const auto& connection = controller_.snapshot();
+    if (connection.busy || connection.vpn == VpnState::Running || connection.vpn == VpnState::Starting) return;
+    controller_.toggle();
 }
 
 void MainWindow::updateDpi() {
@@ -167,17 +182,18 @@ void MainWindow::refreshCache() {
 }
 
 ViewContext MainWindow::makeContext() {
+    const connection::Snapshot& connection = controller_.snapshot();
     return ViewContext{
         painter_, ui_,
-        cached_, cachedPings_, cachedRefreshing_, apps_, logLines_, vpnError_, appSearch_, serverSearch_,
-        cachedUpdate_, cachedWhere_, cachedActive_, stats_, cachedConnections_,
-        (vpn_ == VpnState::Running || vpn_ == VpnState::Stopping) && !connectedServer_.id.empty() ?
-            &connectedServer_ : hasCachedServer_ ? &cachedServer_ : nullptr,
+        cached_, cachedPings_, cachedRefreshing_, apps_, logLines_, connection.error, appSearch_, serverSearch_,
+        cachedUpdate_, cachedWhere_, cachedActive_, controller_.stats(), cachedConnections_,
+        (connection.vpn == VpnState::Running || connection.vpn == VpnState::Stopping) && !connection.server.id.empty() ?
+            &connection.server : hasCachedServer_ ? &cachedServer_ : nullptr,
         &editRect_,
-        vpn_,
+        connection.vpn,
         cachedPinging_,
         model_.needReconnect(),
-        proxyHint_,
+        connection.proxyHint,
         cachedCheckingWhere_,
         (int)logSource_,
         cachedAutostart_,
@@ -185,7 +201,7 @@ ViewContext MainWindow::makeContext() {
         editTarget_ == EditTarget::Domain,
         editAction_, input_.value(), input_.state(),
         scroll(), angle_, glow_, discHover_, appsLoading_, pointerX_, pointerY_,
-        checkingConnection_, connectionChecks_.size(), (blocking_ || tunnel_.hasTrafficGuard()) && !vpnBusy_
+        connection.checking, connection.checks.size(), (connection.recovering || connection.guardHeld) && !connection.busy
     };
 }
 
@@ -215,8 +231,8 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
     if (tray_.handleMessage(msg, l)) return 0;
     switch (msg) {
 
-    case WM_VINYL_PREFLIGHT_DONE:
-        finishPreflight();
+    case WM_VINYL_EXIT:
+        DestroyWindow(hwnd_);
         return 0;
 
     case WM_NCCALCSIZE: {
@@ -327,21 +343,17 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == kReconnectTimer) {
-            cancelReconnect();
-            if (!wantConnected_ || destroying_) return 0;
-            // ядро сейчас занято (например, поднимает защиту) — подождем и попробуем снова
-            if (vpnBusy_) scheduleReconnect(1000);
-            else runVpn(true);
+            if (!destroying_) controller_.onRetryTimer();
             return 0;
         }
         if (w != kTickTimer) return 0;
         const ULONGLONG now = GetTickCount64();
         bool needRedraw = false;
         if (input_.blink(now)) needRedraw = true;
-        if ((tab_ == Tab::Home || tab_ == Tab::Connections) && vpn_ == VpnState::Running &&
+        if ((tab_ == Tab::Home || tab_ == Tab::Connections) && controller_.snapshot().vpn == VpnState::Running &&
             now - lastStatsFrame_ >= 1000) {
             lastStatsFrame_ = now;
-            if (tab_ == Tab::Connections) cachedConnections_ = stats_.connections();
+            if (tab_ == Tab::Connections) cachedConnections_ = controller_.stats().connections();
             refreshActiveServer();
             needRedraw = true;
         }
@@ -365,10 +377,9 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
 
-    case WM_VINYL_STATE: {
-        applyVpnState();
+    case WM_VINYL_STATE:
+        controller_.processPending();
         return 0;
-    }
 
     case WM_VINYL_MODEL: {
         refreshCache();
@@ -381,12 +392,6 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
     case WM_VINYL_TOAST:
         updateTimer();
         InvalidateRect(hwnd_, nullptr, FALSE);
-        return 0;
-
-    case WM_VINYL_VPN_DONE:
-        if (vpnWorker_.joinable()) vpnWorker_.join();
-        vpnBusy_ = false;
-        applyVpnState();
         return 0;
 
     case WM_VINYL_APPS: {
@@ -538,7 +543,7 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
             case TextInput::Key::Ignored: break;
             }
         }
-        if (w == VK_SPACE && tab_ == Tab::Home) { toggleVpn(); return 0; }
+        if (w == VK_SPACE && tab_ == Tab::Home) { controller_.toggle(); return 0; }
         if (w == VK_F5 && tab_ == Tab::Servers) { model_.refreshAll(); return 0; }
         if (w == VK_F5 && tab_ == Tab::Routes) { refreshApps(); return 0; }
         if (tab_ != Tab::Home && (w == VK_NEXT || w == VK_PRIOR || w == VK_HOME || w == VK_END)) {
@@ -564,39 +569,23 @@ LRESULT MainWindow::onMessage(UINT msg, WPARAM w, LPARAM l) {
         // следующем входе туннель уже не поднимется.
         if (w) {
             destroying_ = true;
-            wantConnected_ = false;
-            checkingConnection_ = false;
-            cancelReconnect();
-            if (vpnWorker_.joinable()) vpnWorker_.join();
-            vpnBusy_ = false;
-            stats_.stop();
-            tunnel_.stop();
+            controller_.shutdown();
         }
         return 0;
 
     case WM_POWERBROADCAST:
         // После сна туннель обычно формально жив, но трафик через него уже не идет:
         // маршруты и интерфейсы в системе успели смениться. Проще поднять заново.
-        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
-            if (wantConnected_ && !destroying_) {
-                applog::line("вернулись из сна, переподключаемся");
-                reconnectTry_ = 0;
-                scheduleReconnect(3000);
-            }
-        }
+        if ((w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !destroying_) controller_.onResume();
         return TRUE;
 
     case WM_DESTROY:
         destroying_ = true;
-        wantConnected_ = false;
-        cancelReconnect();
         // сначала фоновые задачи: они дергают окно, и доработать после его смерти им нельзя
-        if (vpnWorker_.joinable()) vpnWorker_.join();
+        controller_.shutdown();
         if (appsWorker_.joinable()) appsWorker_.join();
         model_.stop();
-        stats_.stop();
-        tunnel_.stop();
-        // ядро снимает системный прокси само, но если его прибили — вернем как было
+        // запись прошлого сеанса, оборванного падением, тоже вернём как было
         sysproxy::restore();
         KillTimer(hwnd_, kTickTimer);
         KillTimer(hwnd_, kSubTimer);
@@ -647,8 +636,9 @@ bool MainWindow::animate() {
     // после паузы вроде перетаскивания окна не проматываем анимацию рывком
     if (dt > 0.1f) dt = 0.1f;
 
-    const bool running = vpn_ == VpnState::Running;
-    const bool starting = vpn_ == VpnState::Starting;
+    const VpnState vpn = controller_.snapshot().vpn;
+    const bool running = vpn == VpnState::Running;
+    const bool starting = vpn == VpnState::Starting;
     bool moving = ui_.animate(dt, animations_);
 
     if (animations_ && tab_ == Tab::Home && (running || starting)) {
@@ -691,7 +681,7 @@ void MainWindow::updateTimer() {
     // потому что WM_TIMER выше 64 кадров не умеет и его вытесняет колесико мыши.
     UINT interval = 0;
     if (!destroying_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
-        if ((tab_ == Tab::Home || tab_ == Tab::Connections) && vpn_ == VpnState::Running) interval = 1000;
+        if ((tab_ == Tab::Home || tab_ == Tab::Connections) && controller_.snapshot().vpn == VpnState::Running) interval = 1000;
         if (editTarget_ != EditTarget::None) interval = 100;   // мигание каретки
         std::lock_guard<std::mutex> lock(toastMutex_);
         if (!toast_.empty()) interval = 100;
@@ -870,12 +860,13 @@ void MainWindow::drawSidebar(D2D1_SIZE_F size) {
 
     const auto status = D2D1::RectF(p.dp(24.f), size.height - p.dp(142.f), width - p.dp(24.f), size.height - p.dp(69.f));
     p.line(D2D1::Point2F(status.left, status.top - p.dp(16.f)), D2D1::Point2F(status.right, status.top - p.dp(16.f)), theme::stroke());
-    const auto color = statusColor(vpn_);
+    const VpnState vpn = controller_.snapshot().vpn;
+    const auto color = statusColor(vpn);
     p.circle(D2D1::Point2F(status.left + p.dp(4.f), status.top + p.dp(14.f)), p.dp(3.f), color);
-    p.text(vpn_ == VpnState::Error ? L"Ошибка соединения" : statusText(vpn_), Font::LabelMedium,
+    p.text(vpn == VpnState::Error ? L"Ошибка соединения" : statusText(vpn), Font::LabelMedium,
            D2D1::RectF(status.left + p.dp(16.f), status.top + p.dp(3.f), status.right, status.top + p.dp(25.f)),
            color, Align::Left, VAlign::Middle);
-    p.text(vpn_ == VpnState::Running ? L"Туннель активен" : L"На вашей частоте.", Font::BodyMedium,
+    p.text(vpn == VpnState::Running ? L"Туннель активен" : L"На вашей частоте.", Font::BodyMedium,
            D2D1::RectF(status.left, status.top + p.dp(33.f), status.right, status.top + p.dp(54.f)), theme::textMuted);
     p.text("DESKTOP  /  " + std::string(install::kVersion), Font::LabelSmall,
            D2D1::RectF(p.dp(24.f), size.height - p.dp(40.f), width - p.dp(20.f), size.height - p.dp(20.f)), theme::textMuted);
@@ -917,143 +908,6 @@ void MainWindow::drawToast(D2D1_SIZE_F size) {
 
 // --- впн ---
 
-void MainWindow::toggleVpn() {
-    if (vpnBusy_) return;
-    runVpn(!blocking_ && !tunnel_.hasTrafficGuard() && vpn_ != VpnState::Running && vpn_ != VpnState::Starting);
-}
-
-void MainWindow::runVpn(bool connect, bool checked) {
-    if (vpnBusy_ || destroying_) return;
-    Server server;
-    if (connect && !model_.pickServer(server)) {
-        // Подписку могли удалить во время проверки: состояние «Подключение» не должно зависнуть.
-        cancelReconnect();
-        vpn_ = blocking_ ? VpnState::Starting : tunnel_.state();
-        if (vpn_ != VpnState::Running && !blocking_) {
-            wantConnected_ = false;
-            wasRunning_ = false;
-        }
-        updateTrayTip();
-        updateTimer();
-        refreshCache();
-        say("Сначала добавьте сервер");
-        setTab(Tab::Servers);
-        return;
-    }
-    AppState state = model_.state();
-    if (connect && !checked) {
-        // Сначала объясняем заведомую причину отказа, потом просим права и меняем сеть.
-        // Перечисление процессов и адаптеров не должно задерживать отрисовку окна.
-        checkingConnection_ = true;
-        vpnBusy_ = true;
-        checkedTransport_ = state.settings.transport;
-        checkedInterface_ = state.settings.outboundInterface;
-        if (vpn_ != VpnState::Running) vpn_ = VpnState::Starting;
-        pendingChecks_.clear();
-        updateTimer();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        vpnWorker_ = std::thread([this, mode = checkedTransport_, selected = checkedInterface_] {
-            pendingChecks_ = env::checkConnection(mode == Transport::Tunnel, text::wide(selected));
-            PostMessageW(hwnd_, WM_VINYL_PREFLIGHT_DONE, 0, 0);
-        });
-        return;
-    }
-    // Туннель без прав администратора не поднять: свой сетевой адаптер создать не дадут.
-    // Просим права здесь, а не при запуске, чтобы окно открывалось без лишнего UAC.
-    if (connect && state.settings.transport == Transport::Tunnel && !elevation::isElevated()) {
-        // Права уже просили и не получили (отказ в UAC, отключенный UAC, не админ):
-        // второй раз спрашивать бессмысленно, лучше показать выход.
-        if (!elevation::relaunched()) {
-            say("Нужны права администратора, перезапускаю");
-            if (elevation::relaunch(L"--connect")) {
-                // новый экземпляр уже ждет, пока мы освободим место
-                DestroyWindow(hwnd_);
-                return;
-            }
-        }
-        // Отказ UAC не отменяет ещё работающий системный прокси.
-        const bool keepRunning = tunnel_.state() == VpnState::Running && !blocking_;
-        vpn_ = keepRunning ? VpnState::Running : VpnState::Error;
-        vpnError_ = L"Без прав администратора туннель не поднять";
-        proxyHint_ = true;
-        if (!keepRunning && !blocking_) wantConnected_ = false;
-        if (keepRunning) say("Переход в туннель отменён. Режим прокси продолжает работать");
-        updateTrayTip();
-        updateTimer();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
-    }
-    proxyHint_ = false;
-    if (connect) {
-        connectedServer_ = server;
-        model_.setNeedReconnect(false);
-    } else {
-        // отключил человек — обрыв больше не повод что-то поднимать
-        wantConnected_ = false;
-        wasRunning_ = false;
-        reconnectTry_ = 0;
-    }
-
-    cancelReconnect();
-    if (connect) wantConnected_ = true;
-    blocking_ = false;
-    vpnBusy_ = true;
-    vpn_ = connect ? VpnState::Starting : VpnState::Stopping;
-    vpnError_.clear();
-    updateTrayTip();
-    updateTimer();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    // На автовыборе отдаем ядру целую группу: дальше оно само меряет задержку и держит
-    // лучший сервер, а если тот отвалится — переключится без нашего участия.
-    std::vector<Server> group;
-    if (connect) group = model_.pickGroup(kAutoGroupSize);
-    if (connect && group.empty()) group.push_back(server);
-
-    vpnWorker_ = std::thread([this, connect, group, routing = state.routing, settings = state.settings] {
-        stats_.stop();
-        if (connect) tunnel_.start(group, routing, settings);
-        else tunnel_.stop();
-        PostMessageW(hwnd_, WM_VINYL_VPN_DONE, 0, 0);
-    });
-}
-
-void MainWindow::finishPreflight() {
-    if (!checkingConnection_ || destroying_) return;
-    if (vpnWorker_.joinable()) vpnWorker_.join();
-    vpnBusy_ = false;
-    checkingConnection_ = false;
-    // Настройки могли поменяться, пока шла проверка: чужой результат применять нельзя.
-    const auto settings = model_.state().settings;
-    if (settings.transport != checkedTransport_ || settings.outboundInterface != checkedInterface_) {
-        runVpn(true);
-        return;
-    }
-    connectionChecks_ = std::move(pendingChecks_);
-    const env::Check* failure = nullptr;
-    for (const auto& check : connectionChecks_) {
-        applog::line("проверка подключения [" + check.code + "]: " + text::narrow(check.title));
-        if (!failure && check.severity == env::Severity::Error) failure = &check;
-    }
-    if (!failure) {
-        runVpn(true, true);
-        return;
-    }
-    cancelReconnect();
-    // Отказ проверки не останавливает уже работающий туннель или защитный процесс.
-    if (tunnel_.state() == VpnState::Running && !blocking_) {
-        vpn_ = VpnState::Running;
-        say("Переподключение отменено. Причина — в диагностике");
-    } else {
-        vpn_ = VpnState::Error;
-        if (!blocking_) wantConnected_ = false;
-    }
-    vpnError_ = failure->title;
-    proxyHint_ = failure->action == env::Action::UseProxy;
-    updateTrayTip();
-    updateTimer();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
 void MainWindow::pickNetworkInterface() {
     const auto snapshot = env::take();
     const auto selected = text::wide(model_.state().settings.outboundInterface);
@@ -1084,17 +938,18 @@ void MainWindow::pickNetworkInterface() {
 }
 
 void MainWindow::showDiagnostics() {
+    const connection::Snapshot& connection = controller_.snapshot();
     std::wstring message;
-    for (const auto& check : connectionChecks_) {
+    for (const auto& check : connection.checks) {
         if (!message.empty()) message += L"\n\n";
         message += (check.severity == env::Severity::Error ? L"Требует исправления: " : L"Предупреждение: ")
                    + check.title + L"\n" + check.detail;
     }
-    if (!vpnError_.empty()) {
+    if (!connection.error.empty()) {
         if (!message.empty()) message += L"\n\n";
-        message += L"Последнее подключение: " + vpnError_;
+        message += L"Последнее подключение: " + connection.error;
     }
-    if (proxyHint_) {
+    if (connection.proxyHint) {
         message += L"\n\nКнопка «Режим прокси» переключит режим и повторит подключение. "
                    L"Он работает без администратора, но охватывает только приложения, "
                    L"которые используют системный прокси Windows.";
@@ -1104,90 +959,8 @@ void MainWindow::showDiagnostics() {
     MessageBoxW(hwnd_, message.c_str(), L"Диагностика подключения — Vinyl", MB_OK | MB_ICONINFORMATION);
 }
 
-void MainWindow::applyVpnState() {
-    if (checkingConnection_) return;
-    VpnState before = vpn_;
-    VpnState state = tunnel_.state();
-    if (vpnBusy_ && (state == VpnState::Stopped || state == VpnState::Stopping)) return;
-
-    if (blocking_) {
-        // Между попытками фильтры живут в Vinyl, отдельного защитного ядра нет.
-        vpn_ = VpnState::Starting;
-        vpnError_ = text::wide(tunnel_.message());
-        updateTrayTip();
-        updateTimer();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
-    }
-
-    vpn_ = state;
-    vpnError_ = text::wide(tunnel_.message());
-
-    if (vpn_ != VpnState::Running) cachedActive_.clear();
-    if (vpn_ == VpnState::Running && before != VpnState::Running) {
-        // Про восстановление говорим только если до этого рвалось: иначе это обычное
-        // подключение, и сообщать не о чем.
-        if (reconnectTry_ > 0) tray_.notify(L"Vinyl", L"Связь восстановлена");
-        stats_.start(tunnel_.apiPort());
-        reconnectTry_ = 0;
-        wasRunning_ = true;
-        model_.rememberConnected(connectedServer_.id);
-    }
-    if (vpn_ != VpnState::Running && !vpnBusy_) stats_.stop();
-
-    // Ядро могло уйти само: моргнула сеть, отвалился сервер, кончился ключ. Оставлять
-    // человека без туннеля молча нельзя — пробуем поднять обратно, с паузой побольше
-    // на каждой следующей попытке. Если туннель еще ни разу не поднялся, дело не в
-    // обрыве, а в конфиге или правах: тут переподключение не поможет, показываем ошибку.
-    if (vpn_ == VpnState::Error && wantConnected_ && wasRunning_ && !vpnBusy_ && !destroying_ && !reconnectPending_) {
-        const unsigned delays[] = { 2000, 5000, 15000 };
-        const int attempts = (int)(sizeof(delays) / sizeof(delays[0]));
-        // С включенной защитой сдаваться некуда: трафик все равно заблокирован,
-        // так что пробуем дальше, пока человек сам не нажмет отключение.
-        const bool guard = tunnel_.hasTrafficGuard();
-        if (reconnectTry_ < attempts || guard) {
-            const unsigned delay = delays[reconnectTry_ < attempts ? reconnectTry_ : attempts - 1];
-            reconnectTry_++;
-            applog::line("туннель оборвался, попытка " + std::to_string(reconnectTry_) +
-                         " через " + std::to_string(delay / 1000) + " с");
-            const bool verifiedGuard = guard && tunnel_.trafficGuardVerified();
-            const std::string retryMessage = verifiedGuard ? "Связь потеряна. Фильтры защиты остаются включены, переподключаемся"
-                : guard ? "Связь потеряна. Защита не подтверждена; подробности в диагностике" : "Соединение потеряно, переподключаемся";
-            say(retryMessage);
-            // только на первой попытке: дальше это был бы спам
-            if (reconnectTry_ == 1) {
-                tray_.notify(L"Vinyl", text::wide(retryMessage));
-            }
-            scheduleReconnect(delay);
-            if (guard) blockTraffic();
-        } else {
-            applog::line("переподключиться не вышло, ждем человека");
-            wantConnected_ = false;
-            wasRunning_ = false;
-            reconnectTry_ = 0;
-        }
-    }
-
-    updateTrayTip();
-    updateTimer();
-    InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void MainWindow::scheduleReconnect(unsigned delayMs) {
-    if (destroying_) return;
-    reconnectPending_ = SetTimer(hwnd_, kReconnectTimer, delayMs, nullptr) != 0;
-    if (!reconnectPending_) say("Не удалось запланировать восстановление. Нажмите «Переподключить»");
-}
-
-void MainWindow::cancelReconnect() {
-    KillTimer(hwnd_, kReconnectTimer);
-    reconnectPending_ = false;
-}
-
-void MainWindow::blockTraffic() {
-    if (vpnBusy_ || destroying_ || blocking_ || !tunnel_.hasTrafficGuard()) return;
-    blocking_ = true;
-    vpn_ = VpnState::Starting;
+void MainWindow::onConnectionChanged(const connection::Snapshot& snapshot) {
+    if (snapshot.vpn != VpnState::Running) cachedActive_.clear();
     updateTrayTip();
     updateTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1205,7 +978,7 @@ void MainWindow::setTab(Tab tab) {
     ui_.hot = ActNone;
     ui_.pressed = ActNone;
     if (tab == Tab::Routes) refreshApps();
-    if (tab == Tab::Connections) cachedConnections_ = stats_.connections();
+    if (tab == Tab::Connections) cachedConnections_ = controller_.stats().connections();
     // журнал читаем с диска не сразу: пусть сначала уйдет первый кадр перехода
     if (tab == Tab::Settings) PostMessageW(hwnd_, WM_VINYL_LOG, 0, 0);
     updateTimer();
@@ -1298,7 +1071,7 @@ void MainWindow::onClick(int id) {
     case ActMinimize: ShowWindow(hwnd_, SW_MINIMIZE); break;
     case ActMaximize: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); break;
     case ActCloseWindow: ShowWindow(hwnd_, SW_HIDE); break;
-    case ActConnect: toggleVpn(); break;
+    case ActConnect: controller_.toggle(); break;
     case ActDiagnostics: showDiagnostics(); break;
     case ActDnsBase + 3:
         // Новый адрес применяется только после проверки: пустая форма не должна
@@ -1312,7 +1085,7 @@ void MainWindow::onClick(int id) {
         break;
     case ActCustomDnsSave: closeEditor(true); break;
     case ActNetworkInterface: pickNetworkInterface(); break;
-    case ActReconnect: runVpn(true); break;
+    case ActReconnect: controller_.connect(); break;
     case ActPaste: pasteFromClipboard(); break;
     case ActPingAll: model_.pingAll(); break;
     case ActRefreshAll: model_.refreshAll(); break;
@@ -1338,9 +1111,8 @@ void MainWindow::onClick(int id) {
         // человек согласился на режим без прав прямо с карточки ошибки
         model_.setTransport(Transport::Proxy);
         model_.setNeedReconnect(false);
-        proxyHint_ = false;
         refreshCache();
-        runVpn(true);
+        controller_.connect();
         break;
     case ActUpdate: {
         const std::string url = model_.updateUrl();
@@ -1579,14 +1351,15 @@ void MainWindow::closeEditor(bool commit) {
 // --- трей ---
 
 void MainWindow::updateTrayTip() {
-    tray_.setTip(L"Vinyl — " + statusText(vpn_));
+    tray_.setTip(L"Vinyl — " + statusText(controller_.snapshot().vpn));
 }
 
 tray::Menu MainWindow::trayMenuModel() {
     Server server;
     const bool ready = model_.pickServer(server);
-    return tray::makeMenu(cached_, cachedPings_, vpn_ == VpnState::Running || vpn_ == VpnState::Starting,
-                          vpnBusy_, ready ? &server : nullptr);
+    const connection::Snapshot& connection = controller_.snapshot();
+    return tray::makeMenu(cached_, cachedPings_, connection.vpn == VpnState::Running || connection.vpn == VpnState::Starting,
+                          connection.busy, ready ? &server : nullptr);
 }
 
 void MainWindow::onTrayCommand(const tray::Command& command) {
@@ -1596,7 +1369,7 @@ void MainWindow::onTrayCommand(const tray::Command& command) {
         ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(hwnd_);
         break;
-    case tray::Action::Toggle: toggleVpn(); break;
+    case tray::Action::Toggle: controller_.toggle(); break;
     case tray::Action::Servers:
         setTab(Tab::Servers);
         ShowWindow(hwnd_, SW_SHOW);
@@ -1607,7 +1380,7 @@ void MainWindow::onTrayCommand(const tray::Command& command) {
         model_.select(command.serverId);
         refreshCache();
         // Выбор в трее применяется сразу, чтобы не искать второе подтверждение в окне.
-        if (vpn_ == VpnState::Running && !vpnBusy_) runVpn(true);
+        if (controller_.snapshot().vpn == VpnState::Running && !controller_.snapshot().busy) controller_.connect();
         break;
     }
 }

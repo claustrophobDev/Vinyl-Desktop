@@ -63,6 +63,7 @@ add_library(vinyl_core STATIC
     src/vpn/Tunnel.cpp
     src/vpn/TrafficGuard.cpp
     src/app/AppModel.cpp
+    src/app/ConnectionController.cpp
     src/app/Autostart.cpp
     src/app/Elevation.cpp
     src/app/Env.cpp
@@ -152,6 +153,12 @@ add_test(NAME build_tools COMMAND powershell -NoProfile -ExecutionPolicy Bypass 
 add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp src/ui/TextInput.cpp src/ui/Clipboard.cpp src/ui/Tray.cpp)
 target_link_libraries(vinyl_tests PRIVATE vinyl_core user32)
 add_test(NAME logic COMMAND vinyl_tests)
+
+# подключение, переподключение и права без ядра: бэкенд подменён
+add_executable(vinyl_connection_tests tests/ConnectionTests.cpp)
+target_link_libraries(vinyl_connection_tests PRIVATE vinyl_core)
+add_test(NAME connection COMMAND vinyl_connection_tests)
+set_tests_properties(connection PROPERTIES TIMEOUT 60)
 
 add_executable(vinyl_guard_tests tests/TrafficGuardTests.cpp)
 target_link_libraries(vinyl_guard_tests PRIVATE vinyl_core)

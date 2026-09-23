@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "app/AppModel.h"
+#include "app/ConnectionController.h"
 #include "app/Env.h"
 #include "app/Processes.h"
 #include "ui/Actions.h"
@@ -23,8 +24,6 @@
 #include "ui/views/ServersView.h"
 #include "ui/views/SettingsView.h"
 #include "vpn/SystemProxy.h"
-#include "vpn/Tunnel.h"
-#include "vpn/Stats.h"
 
 enum class Tab { Home = 0, Servers = 1, Routes = 2, Connections = 3, Settings = 4 };
 inline const int kTabCount = 5;
@@ -57,16 +56,9 @@ private:
     ViewContext makeContext();
 
     void onClick(int id);
-    void toggleVpn();
-    void runVpn(bool connect, bool checked = false);
-    void finishPreflight();
+    // Подключением занимается ConnectionController, окно только показывает его состояние.
+    void onConnectionChanged(const connection::Snapshot& snapshot);
     void showDiagnostics();
-    void applyVpnState();
-    // ядро упало само или машина вернулась из сна: поднимаем туннель обратно
-    void scheduleReconnect(unsigned delayMs);
-    void cancelReconnect();
-    // переводит UI в восстановление при сохранённой WFP-сессии
-    void blockTraffic();
     void refreshApps();
     // кого держит группа автовыбора: спрашиваем у ядра и переводим id в имя
     void refreshActiveServer();
@@ -112,8 +104,6 @@ private:
     Painter painter_;
     Ui ui_;
     AppModel model_;
-    Tunnel tunnel_;
-    TrafficStats stats_;
 
     HomeView homeView_;
     ConnectionsView connectionsView_;
@@ -157,29 +147,6 @@ private:
     bool animations_ = true;
     bool destroying_ = false;
 
-    std::thread vpnWorker_;
-    bool vpnBusy_ = false;
-    bool checkingConnection_ = false;
-    Transport checkedTransport_ = Transport::Tunnel;
-    std::string checkedInterface_;
-    // Рабочий поток заполняет результат отдельно: UI читает его только после join.
-    std::vector<env::Check> pendingChecks_;
-    std::vector<env::Check> connectionChecks_;
-    Server connectedServer_;
-    // человек хочет быть подключенным: пока это так, обрыв — повод переподключиться
-    bool wantConnected_ = false;
-    // туннель уже работал в этом подключении: значит ошибка — это обрыв, а не кривой конфиг
-    bool wasRunning_ = false;
-    // в правах отказали: на карточке ошибки показываем выход через системный прокси
-    bool proxyHint_ = false;
-    // между попытками восстановления; фильтры принадлежат Tunnel, а не ядру
-    bool blocking_ = false;
-    int reconnectTry_ = 0;
-    bool reconnectPending_ = false;
-
-    VpnState vpn_ = VpnState::Stopped;
-    std::wstring vpnError_;
-
     TextInput input_;
     EditTarget editTarget_ = EditTarget::None;
     int editAction_ = ActNone;
@@ -206,4 +173,8 @@ private:
     bool tracking_ = false;
     // где стоял курсор на последней прокрутке: после нее под ним уже другая строка
     POINT wheelCursor_ = { -1, -1 };
+
+    // Последним: разрушается первым, пока окно, трей и модель ещё живы. Его колбэки
+    // трогают их, а деструктор дожидается фоновых потоков ядра.
+    ConnectionController controller_{ model_ };
 };

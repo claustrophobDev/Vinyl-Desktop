@@ -69,7 +69,8 @@ struct Callbacks {
     // Только wake вызывается из фоновых потоков. Остальные — из оконного потока.
     std::function<void()> wake;
     std::function<void(const Snapshot&)> changed;
-    std::function<void(unsigned)> retryTimer;
+    // false, если Windows не дала таймер: тогда сами скажем, что восстановления не будет
+    std::function<bool(unsigned)> retryTimer;
     std::function<void()> cancelTimer;
     std::function<void(const std::string&)> message;
     std::function<void(const std::wstring&)> notify;
@@ -123,7 +124,6 @@ private:
     std::atomic<bool> coreChanged_{false};
     // Результат рабочего потока читается только после join.
     std::vector<env::Check> pendingChecks_;
-    std::string workerError_;
     Transport checkedTransport_ = Transport::Tunnel;
     std::string checkedInterface_;
     bool wantConnected_ = false;
