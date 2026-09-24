@@ -37,7 +37,7 @@ jobs:
     env:
       VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref }}
 
@@ -62,7 +62,7 @@ jobs:
           if ($Matches[1] -ne $env:VERSION) { Write-Host "::error::тег $env:VERSION, а в коде $($Matches[1])"; exit 1 }
 
       - name: кэш зависимостей
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\deps
           key: deps-x64-${{ hashFiles('tools/bootstrap-deps.ps1') }}
