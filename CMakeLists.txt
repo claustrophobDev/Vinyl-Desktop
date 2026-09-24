@@ -138,6 +138,20 @@ target_link_libraries(vinyl_uninstall PRIVATE vinyl_core)
 add_executable(vinyl_check tests/CheckConfig.cpp)
 target_link_libraries(vinyl_check PRIVATE vinyl_core)
 
+# Тестам ядра нужен sing-box рядом с exe. Без него они пропускаются, и ctest остаётся
+# зелёным, ничего не проверив, — так что кладём ядро из зависимостей сами.
+set(VINYL_CORE_DIR "${VINYL_DEPS_DIR}/sing-box-1.14.0-windows-${VINYL_MANIFEST_ARCH}"
+    CACHE PATH "папка с sing-box.exe для тестов ядра")
+set(VINYL_WINTUN_DLL "${VINYL_DEPS_DIR}/wintun/bin/${VINYL_MANIFEST_ARCH}/wintun.dll")
+if(EXISTS "${VINYL_CORE_DIR}/sing-box.exe" AND EXISTS "${VINYL_WINTUN_DLL}")
+    add_custom_command(TARGET vinyl_check POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:vinyl_check>/core"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VINYL_CORE_DIR}/sing-box.exe" "$<TARGET_FILE_DIR:vinyl_check>/core/"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VINYL_WINTUN_DLL}" "$<TARGET_FILE_DIR:vinyl_check>/core/")
+else()
+    message(STATUS "Нет ядра в ${VINYL_CORE_DIR}: тесты ядра будут пропущены")
+endif()
+
 # сторож слоев: следит, чтобы логика не начала тянуть заголовки интерфейса
 add_test(NAME layers COMMAND powershell -ExecutionPolicy Bypass -File
          "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-layers.ps1")

@@ -1,0 +1,66 @@
+# Сборка и тесты на каждый пуш. Раньше гарантии зависели от того, запустил ли кто-то
+# ctest у себя; теперь зелёная галочка у коммита означает, что тесты прошли на чистой машине.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  x64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: кэш зависимостей
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\deps
+          key: deps-x64-${{ hashFiles('tools/bootstrap-deps.ps1') }}
+
+      - name: зависимости
+        run: tools\bootstrap-deps.ps1 -Architecture x64 -Deps "$env:RUNNER_TEMP\deps"
+
+      - name: сборка
+        run: tools\build.ps1 -Architecture x64 -Build build-release -Deps "$env:RUNNER_TEMP\deps"
+
+      - name: тесты
+        run: tools\ci-test.ps1 -Build build-release
+
+  # Тестов нет: arm64-бинарники на x64-машине не запустить. Зато сборка ловит всё,
+  # что ломает компиляцию под arm, до того как это дойдёт до выпуска.
+  arm64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: кэш зависимостей
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\deps
+          key: deps-arm64-${{ hashFiles('tools/bootstrap-deps.ps1') }}
+
+      - name: зависимости
+        run: tools\bootstrap-deps.ps1 -Architecture arm64 -Deps "$env:RUNNER_TEMP\deps"
+
+      - name: сборка
+        run: tools\build.ps1 -Architecture arm64 -Build build-arm64 -Deps "$env:RUNNER_TEMP\deps"
