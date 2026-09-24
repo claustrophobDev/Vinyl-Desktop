@@ -12,6 +12,9 @@ param(
     [switch]$NoBuild,   # не пересобирать, взять что уже лежит
     [switch]$NoZip,
     [switch]$NoSign,    # собрать без подписи
+    # Для выпуска: без подписи не собираем вовсе. Дома сборка без сертификата — это
+    # нормально, а выложенный неподписанный архив после подписанных сбивает с толку.
+    [switch]$RequireSign,
     # Отпечаток сертификата в хранилище Windows. Ключ берём оттуда, а не из pfx:
     # пароль от pfx иначе пришлось бы держать в скрипте, а оттуда он уезжает в историю
     # команд, в список процессов и однажды в гит.
@@ -211,11 +214,15 @@ Set-Content -Path (Join-Path $out "Как пользоваться.txt") -Value 
 #
 # Обязателен /tr: без метки времени подпись умирает вместе с сертификатом, и старые
 # сборки в один день становятся "испорченными". С меткой она живёт дальше.
+if ($NoSign -and $RequireSign) { throw "-NoSign и -RequireSign вместе не бывают" }
 if (-not $NoSign) {
     $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
                 Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1
     $cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $Thumbprint }
 
+    if ($RequireSign -and ($null -eq $signtool -or $null -eq $cert)) {
+        throw "Выпуск без подписи не собираем: " + $(if ($null -eq $signtool) { "нет signtool.exe" } else { "нет сертификата $Thumbprint в Cert:\CurrentUser\My" })
+    }
     if ($null -eq $signtool) {
         Write-Host "ВНИМАНИЕ: не нашёл signtool.exe, сборка осталась без подписи"
     } elseif ($null -eq $cert) {

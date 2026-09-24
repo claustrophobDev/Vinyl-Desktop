@@ -164,6 +164,8 @@ add_test(NAME release_metadata_tests COMMAND powershell -NoProfile -ExecutionPol
          "${CMAKE_CURRENT_SOURCE_DIR}/tests/ReleaseMetadata.Tests.ps1")
 add_test(NAME build_tools COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BuildTools.Tests.ps1")
+add_test(NAME release_notes COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
+         "${CMAKE_CURRENT_SOURCE_DIR}/tests/ReleaseNotes.Tests.ps1")
 add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp src/ui/TextInput.cpp src/ui/Clipboard.cpp src/ui/Tray.cpp)
 target_link_libraries(vinyl_tests PRIVATE vinyl_core user32)
 add_test(NAME logic COMMAND vinyl_tests)

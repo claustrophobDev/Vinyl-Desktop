@@ -1,0 +1,129 @@
+# Выпуск по тегу версии: собрать, прогнать тесты, подписать, выложить на страницу
+# загрузок и убедиться, что программа у людей видит обновление.
+#
+#   git tag 1.12.0 && git push origin 1.12.0
+#
+# Нужны три секрета репозитория:
+#   VINYL_SIGNING_PFX       сертификат подписи, pfx в base64
+#   VINYL_SIGNING_PASSWORD  пароль от него
+#   VINYL_RELEASES_TOKEN    токен с правом записи Contents в claustrophobDev/Vinyl-Releases
+# Без любого из них выпуск не начинается: неподписанный архив после подписанных сбивает
+# людей с толку, а без токена выложить некуда.
+name: release
+
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'уже существующий тег версии, например 1.12.0'
+        required: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    env:
+      VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref }}
+
+      - name: секреты на месте
+        env:
+          PFX: ${{ secrets.VINYL_SIGNING_PFX }}
+          PASSWORD: ${{ secrets.VINYL_SIGNING_PASSWORD }}
+          TOKEN: ${{ secrets.VINYL_RELEASES_TOKEN }}
+        run: |
+          $missing = @()
+          if (-not $env:PFX) { $missing += 'VINYL_SIGNING_PFX' }
+          if (-not $env:PASSWORD) { $missing += 'VINYL_SIGNING_PASSWORD' }
+          if (-not $env:TOKEN) { $missing += 'VINYL_RELEASES_TOKEN' }
+          if ($missing) { Write-Host "::error::Нет секретов: $($missing -join ', '). Выпуск не начат."; exit 1 }
+
+      - name: тег совпадает с версией в коде
+        run: |
+          tools\check-release.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $header = Get-Content src\app\Install.h -Raw
+          if ($header -notmatch 'kVersion\s*=\s*"([^"]+)"') { Write-Host '::error::нет kVersion'; exit 1 }
+          if ($Matches[1] -ne $env:VERSION) { Write-Host "::error::тег $env:VERSION, а в коде $($Matches[1])"; exit 1 }
+
+      - name: кэш зависимостей
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\deps
+          key: deps-x64-${{ hashFiles('tools/bootstrap-deps.ps1') }}
+
+      - name: зависимости
+        run: tools\bootstrap-deps.ps1 -Architecture x64 -Deps "$env:RUNNER_TEMP\deps"
+
+      - name: сборка
+        run: tools\build.ps1 -Architecture x64 -Build build-release -Deps "$env:RUNNER_TEMP\deps"
+
+      - name: тесты
+        run: tools\ci-test.ps1 -Build build-release
+
+      # Сертификат самоподписанный. Чтобы pack.ps1 проверил подпись так же, как дома,
+      # кладём его открытую часть в доверенные корни этой одноразовой машины.
+      - name: сертификат подписи
+        env:
+          PFX: ${{ secrets.VINYL_SIGNING_PFX }}
+          PASSWORD: ${{ secrets.VINYL_SIGNING_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX))
+          try {
+            $secure = ConvertTo-SecureString $env:PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+            $cer = Join-Path $env:RUNNER_TEMP 'signing.cer'
+            Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+            # Out-File -Encoding utf8 в 5.1 пишет BOM, и имя переменной получило бы невидимый символ
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "THUMBPRINT=$($cert.Thumbprint)`n")
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: упаковка
+        run: tools\pack.ps1 -NoBuild -RequireSign -Build build-release -Deps "$env:RUNNER_TEMP\deps" -Thumbprint $env:THUMBPRINT
+
+      - name: описание
+        run: tools\release-notes.ps1 -Version $env:VERSION -Sums outputs\SHA256SUMS.txt -Out "$env:RUNNER_TEMP\notes.md"
+
+      - name: публикация
+        env:
+          GH_TOKEN: ${{ secrets.VINYL_RELEASES_TOKEN }}
+        run: tools\publish.ps1 -Version $env:VERSION -Notes "$env:RUNNER_TEMP\notes.md" -Sums outputs\SHA256SUMS.txt -Files "outputs\Vinyl-$env:VERSION.zip"
+
+      # Тем же кодом, что у людей в программе. API отдаёт новый выпуск не мгновенно.
+      - name: апдейтер видит выпуск
+        run: |
+          $ErrorActionPreference = 'Continue'
+          for ($i = 0; $i -lt 12; $i++) {
+            $out = & build-release\vinyl_check.exe --update 0.0.0 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -and $out.Contains($env:VERSION)) { Write-Host "апдейтер видит $env:VERSION"; exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          Write-Host "::error::апдейтер не видит $($env:VERSION): $out"
+          exit 1
+
+      - name: уборка сертификата
+        if: always()
+        run: |
+          if ($env:THUMBPRINT) {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:THUMBPRINT" -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$env:THUMBPRINT" -ErrorAction SilentlyContinue
+          }
