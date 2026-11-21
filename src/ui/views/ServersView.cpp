@@ -33,8 +33,7 @@ void ServersView::prepare(const ViewContext& c) {
         ++found_;
     }
 
-    // Порядок считаем здесь же, один раз на изменение списка: в подписке бывают тысячи
-    // серверов, и сортировать их каждый кадр было бы расточительно.
+    // Кэшируем порядок строк между кадрами.
     for (auto& group : groups_) {
         sortServers(c.state.servers, group.second, sort_, c.pings, c.state.favorites);
     }
@@ -87,8 +86,6 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
                  ActServerSearch, editingSearch ? &c.editState : nullptr);
     }
 
-    // Панели присылают серверы в своем порядке, и людям, которые к нему привыкли,
-    // ломать его нельзя. Поэтому "как в подписке" остается первым и стоит по умолчанию.
     const float sortTop = area.top + p.dp(120.f);
     const float sortRight = area.left + std::min(p.dp(520.f), (area.right - area.left) * .62f);
     w::segmented(c.ui, D2D1::RectF(area.left, sortTop, sortRight, sortTop + p.dp(38.f)),
@@ -321,7 +318,6 @@ void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
     p.text(L"появятся здесь. Или начните с одного ключа.", Font::BodyLarge,
            D2D1::RectF(left, top + p.dp(201.f), textRight, top + p.dp(226.f)), theme::textMuted);
 
-    // Схема орбит — иллюстрация коллекции, без вымышленных серверов или показателей.
     const auto center = D2D1::Point2F(panel.left + width * .80f, top + p.dp(130.f));
     const float radius = std::min(p.dp(108.f), width * .145f);
     p.glow(center, radius * 1.65f, theme::accent, .13f);

@@ -11,13 +11,12 @@
 #include "app/Log.h"
 #include "app/Paths.h"
 #include "vpn/SystemProxy.h"
-#include "vpn/Tunnel.h"
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
-    bool preview = false;   // отладочный запуск рядом с настоящим
-    bool tray = false;      // так нас зовет автозапуск: окно не показываем
+    bool preview = false;
+    bool tray = false;
     bool connectNow = false;
-    DWORD takeover = 0;     // pid экземпляра, который сейчас закрывается ради нас
+    DWORD takeover = 0;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -30,8 +29,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
     }
     if (argv) LocalFree(argv);
 
-    // Нас перезапустили с правами администратора. Старый экземпляр уже закрывается,
-    // но мьютекс и туннель он отпустит не мгновенно, поэтому ждем.
+    // При повышении прав ждём, пока прежний процесс освободит мьютекс и туннель.
     if (takeover != 0) {
         elevation::markRelaunched();
         HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, takeover);
@@ -41,7 +39,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
         }
     }
 
-    // второй экземпляр не запускаем, просто показываем уже открытое окно
     HANDLE once = CreateMutexW(nullptr, TRUE, preview ? L"VinylDesktopPreview" : L"VinylDesktopSingleInstance");
     if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND prev = FindWindowW(L"VinylMainWindow", nullptr);
@@ -57,22 +54,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
     applog::open();
     applog::line(tray ? "запуск в трее" : "запуск");
 
-    // Снимок машины в журнал. Отдельным потоком: опрос процессов и адаптеров занимает
-    // доли секунды, но окно из-за них открываться позже не должно.
-    std::thread probe([] { env::writeToLog(env::take()); });
+    std::jthread probe([] { env::writeToLog(env::take()); });
 
-    // в прошлый раз ядро могли прибить вместе с настройками прокси в системе
+    // Восстанавливаем настройки прокси после аварийного завершения.
     sysproxy::restore();
-
-    // поток снимка надо дождаться на любом выходе, иначе рантайм убьет процесс
-    struct Joiner {
-        std::thread& worker;
-        ~Joiner() { if (worker.joinable()) worker.join(); }
-    } joiner{ probe };
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
-    // ярлык и запись в системе делаем сами, чтобы программа находилась поиском винды
     if (!preview) install::ensureRegistered();
 
     MainWindow win;
@@ -89,7 +77,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmdShow) {
         DispatchMessageW(&msg);
     }
 
-    // снимок дописывается в журнал, закрывать журнал раньше нельзя
+    // Дожидаемся записи диагностики перед закрытием журнала.
     probe.join();
     CoUninitialize();
     applog::line("выход");

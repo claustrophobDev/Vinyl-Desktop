@@ -103,16 +103,12 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
 
     // Подпись к объекту остаётся на плоскости экрана и не вращается с винилом.
     if (height > p.dp(338.f)) {
-        // Раньше тут была просто подпись. Теперь на этом месте ответ на главный вопрос
-        // к любому VPN: "а точно ли он работает". Спрашиваем только по нажатию.
         const auto strip = D2D1::RectF(hero.left + width * .52f, hero.bottom - p.dp(56.f),
                                        hero.right - pad, hero.bottom - p.dp(14.f));
         if (active) {
             std::wstring label = L"Проверить соединение";
             if (c.checkingWhere) label = L"Проверяем…";
             else if (!c.whereAmI.empty()) label = L"Выход: " + c.whereAmI;
-            // Надпись тут меняется от "Проверить соединение" до "Выход: Нидерланды",
-            // поэтому ширину считаем по ней, а не держим числом.
             const float want = w::buttonWidth(p, label, glyph::globe, strip.bottom - strip.top);
             const float maxWidth = std::min(want, strip.right - strip.left);
             const float middle = (strip.left + strip.right) * .5f;
@@ -127,7 +123,6 @@ float HomeView::draw(ViewContext& c, D2D1_RECT_F area) {
     }
     p.popClip();
 
-    // Одна спокойная панель телеметрии вместо набора вложенных карточек.
     w::card(c.ui, metrics);
     const float half = (metrics.left + metrics.right) * .5f;
     p.line(D2D1::Point2F(half, metrics.top + p.dp(22.f)), D2D1::Point2F(half, metrics.bottom - p.dp(22.f)), theme::stroke());
@@ -236,8 +231,7 @@ void HomeView::drawServerCard(ViewContext& c, D2D1_RECT_F r) {
     const float left = r.left + p.dp(78.f);
     p.text(c.server ? text::wide(c.server->name) : L"Ваш первый сервер", Font::TitleMedium,
            D2D1::RectF(left, r.top + p.dp(16.f), r.right - p.dp(184.f), cy), theme::text, Align::Left, VAlign::Bottom);
-    // На автовыборе ядро может само переключиться на другой сервер группы, и человек
-    // должен видеть, где он сейчас на самом деле, а не где был в момент подключения.
+    // Показываем текущий сервер группы автовыбора.
     std::wstring detail = c.server ? text::wide(std::string(protocolLabel(c.server->protocol)) + "  ·  " + c.server->host)
                                    : L"Добавьте подписку или ключ доступа";
     if (!c.activeServer.empty() && (!c.server || c.activeServer != text::wide(c.server->name))) {

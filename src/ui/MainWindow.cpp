@@ -47,8 +47,6 @@ static const UINT kReconnectTimer = 2;
 static const UINT kSubTimer = 3;
 // раз в полчаса смотрим, не протухли ли подписки
 static const UINT kSubInterval = 30 * 60 * 1000;
-// сколько серверов отдаем ядру на автовыборе: больше — лишние замеры каждые три минуты
-static const size_t kAutoGroupSize = 16;
 
 struct NavItem { const wchar_t* title; const wchar_t* icon; };
 static const NavItem kNav[kTabCount] = {

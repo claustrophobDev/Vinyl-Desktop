@@ -922,6 +922,8 @@ void testWhoami() {
     CHECK(!whoami::parse("{\"ip\":", broken));
     CHECK(!whoami::parse("[]", broken));
     CHECK(!whoami::parse(R"({"country":"Japan"})", broken));
+    CHECK(!whoami::parse(R"({"country":"Japan"})", where));
+    CHECK(where.ok && where.ip == "1.2.3.4" && where.country == "Japan");
 
     // битую кодировку от сервиса чиним, а не тащим в интерфейс
     whoami::Where dirty;

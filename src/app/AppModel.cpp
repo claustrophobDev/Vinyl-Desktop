@@ -236,8 +236,7 @@ std::vector<Server> AppModel::pickGroup(size_t limit) const {
     }
     sortServers(state_.servers, indexes, ServerSort::Ping, pings_, state_.favorites);
 
-    // Сервер, на котором все работало в прошлый раз, в группе должен быть обязательно:
-    // на холодном старте пингов еще нет, и без этого он мог бы туда не попасть.
+    // Сохраняем последний рабочий сервер, даже если он за пределами лимита.
     if (!state_.lastConnectedId.empty()) {
         auto known = std::find_if(indexes.begin(), indexes.end(), [&](size_t i) {
             return state_.servers[i].id == state_.lastConnectedId;
@@ -280,8 +279,7 @@ bool AppModel::pickServer(Server& out) const {
         }
     }
 
-    // Пингов еще нет (холодный старт, автоподключение): берем тот, на котором в прошлый
-    // раз все получилось. Иначе выбор свелся бы к "первый в списке".
+    // До первого замера пробуем сервер последней успешной сессии.
     if (pings_.empty() && !state_.lastConnectedId.empty()) {
         for (const Server& s : state_.servers) {
             if (s.id == state_.lastConnectedId && s.unsupported.empty()) {
@@ -502,7 +500,6 @@ void AppModel::refresh(const std::string& subId, bool quiet) {
             refreshing_.erase(subId);
         }
         applog::line("подписка обновлена: " + message);
-        // фоновое обновление не дергает человека: он его не просил
         if (!quiet) say(message);
         changed();
     })) {
@@ -522,8 +519,7 @@ void AppModel::refreshAll() {
 }
 
 void AppModel::refreshStale() {
-    // Раз в несколько часов панель успевает поменять список серверов, а человек об этом
-    // не знает: у него просто перестает подключаться. Обновляем сами, молча.
+    // Периодически обновляем подписки, чтобы подхватить изменения на панели.
     const long long maxAge = 6 * 60 * 60 * 1000ll;
     const long long now = clk::nowMs();
 
@@ -820,8 +816,7 @@ void AppModel::setIpv6(bool on) {
         state_.settings.ipv6 = on;
         saveLocked();
     }
-    // включать нечего, если провайдер ipv6 не раздает: ядро все равно поднимет туннель
-    // без него, и лучше сказать об этом сразу, чем оставить человека гадать
+    // Без IPv6 на хосте туннель поднимется только с IPv4.
     if (on && !net::hasGlobalIpv6()) say("У этой сети нет IPv6, туннель поднимется без него");
     setNeedReconnect(true);
 }

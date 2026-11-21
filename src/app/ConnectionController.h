@@ -23,7 +23,7 @@ struct CoreState {
     bool guardHealthy = false;
 };
 
-// Граница нужна для проверки обрывов и отказов без запуска ядра, WFP и системного прокси.
+// В тестах заменяет ядро, фильтры WFP и системный прокси.
 class Backend {
 public:
     virtual ~Backend() = default;
@@ -69,7 +69,7 @@ struct Callbacks {
     // Только wake вызывается из фоновых потоков. Остальные — из оконного потока.
     std::function<void()> wake;
     std::function<void(const Snapshot&)> changed;
-    // false, если Windows не дала таймер: тогда сами скажем, что восстановления не будет
+    // Возвращает false, если таймер создать не удалось.
     std::function<bool(unsigned)> retryTimer;
     std::function<void()> cancelTimer;
     std::function<void(const std::string&)> message;
@@ -107,6 +107,7 @@ private:
     void run(bool connect, bool checked = false);
     void finishPreflight();
     void applyCore();
+    void retryAfterDrop(const connection::CoreState& core);
     void publish();
     void wake();
     bool launch(std::function<void()> work);

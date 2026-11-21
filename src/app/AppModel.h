@@ -14,8 +14,6 @@
 
 #include "data/Models.h"
 
-// вся логика приложения без окон: серверы, подписки, пинг, настройки
-// тяжелое (сеть, пинг) уходит в отдельные потоки, наружу дергается onChanged
 class AppModel {
 public:
     AppModel();
@@ -24,11 +22,11 @@ public:
     AppModel(const AppModel&) = delete;
     AppModel& operator=(const AppModel&) = delete;
 
-    // звать пока окно еще живо: колбеки держат на него указатель
+    // Остановить фоновые задачи до уничтожения окна, на которое ссылаются колбэки.
     void stop();
 
     void load();
-    // зовется из любого потока, окно просто шлет себе сообщение и перерисовывается
+    // Колбэк может быть вызван из фонового потока.
     void onChanged(std::function<void()> callback);
     void onMessage(std::function<void(const std::string&)> callback);
 
@@ -37,10 +35,8 @@ public:
     bool pinging() const;
     std::set<std::string> refreshing() const;
 
-    // какой сервер реально пойдет в ядро: выбранный или лучший по пингу
     bool pickServer(Server& out) const;
-    // Что отдать ядру целиком. На конкретном сервере это он один, на автовыборе —
-    // лучшие по пингу, из которых ядро дальше выбирает само.
+    // Серверы для ядра: выбранный вручную или группа для автовыбора.
     std::vector<Server> pickGroup(size_t limit) const;
     bool findServer(const std::string& id, Server& out) const;
 
@@ -84,8 +80,7 @@ public:
     void setOutboundInterface(const std::string& name);
     void setAutoConnect(bool on);
 
-    // "а точно ли работает": спрашиваем внешний сервис, откуда нас видно.
-    // только по нажатию человека, сами не ходим
+    // Проверка внешнего IP по запросу пользователя.
     void checkWhereAmI();
     std::string whereAmI() const;
     bool checkingWhere() const;

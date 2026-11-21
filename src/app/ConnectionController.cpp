@@ -1,6 +1,7 @@
 #include "app/ConnectionController.h"
 
 #include <system_error>
+#include <utility>
 
 #include "app/AppModel.h"
 #include "app/Elevation.h"
@@ -12,8 +13,7 @@ using connection::Selection;
 
 namespace {
 
-// на автовыборе отдаём ядру не всё подряд: сотня участников — это сотня замеров в минуту
-const size_t kAutoGroupSize = 16;
+constexpr size_t kAutoGroupSize = 16;
 
 class TunnelBackend : public connection::Backend {
 public:
@@ -70,8 +70,7 @@ ConnectionController::ConnectionController(connection::Dependencies dependencies
 }
 
 ConnectionController::~ConnectionController() {
-    // Колбэки не обнуляем до остановки: наблюдатель ядра зовёт wake из своего потока,
-    // и запись в callbacks_ здесь была бы гонкой. shutdown дожидается обоих потоков.
+    // Фоновые потоки могут вызвать wake до завершения shutdown.
     shutdown();
 }
 
@@ -88,7 +87,6 @@ void ConnectionController::publish() {
 }
 
 bool ConnectionController::launch(std::function<void()> work) {
-    // Занятость не пускает сюда второй раз, но join дешевле падения на живом потоке.
     if (worker_.joinable()) worker_.join();
     workerDone_ = false;
     try {
@@ -111,8 +109,6 @@ void ConnectionController::toggle() {
 
 void ConnectionController::connect() {
     if (view_.busy || closing_) return;
-    // Человек сам выбрал подключиться: подсказка про режим прокси своё отработала.
-    // Если причина останется, проверка перед запуском покажет её снова.
     view_.proxyHint = false;
     run(true);
 }
@@ -132,7 +128,7 @@ void ConnectionController::run(bool connect, bool checked) {
     Selection selection;
     if (connect) selection = dependencies_.select();
     if (connect && !selection.available) {
-        // Подписку могли удалить во время проверки: «Подключение» не должно зависнуть.
+        // Подписку могли удалить во время проверки.
         cancelRetry();
         view_.vpn = view_.recovering ? VpnState::Starting : backend_->read().state;
         if (view_.vpn != VpnState::Running && !view_.recovering) {
@@ -146,8 +142,7 @@ void ConnectionController::run(bool connect, bool checked) {
     }
 
     if (connect && !checked) {
-        // Сначала объясняем заведомую причину отказа, потом просим права и меняем сеть.
-        // Перечисление процессов и адаптеров не должно задерживать отрисовку окна.
+        // Проверяем процессы и адаптеры в фоне до запроса прав администратора.
         view_.checking = true;
         view_.busy = true;
         checkedTransport_ = selection.state.settings.transport;
@@ -165,13 +160,10 @@ void ConnectionController::run(bool connect, bool checked) {
         return;
     }
 
-    // Туннель без прав администратора не поднять: свой сетевой адаптер создать не дадут.
     if (connect && selection.state.settings.transport == Transport::Tunnel && !dependencies_.elevated()) {
-        // Права уже просили и не получили: второй раз спрашивать бессмысленно.
         if (!dependencies_.relaunched()) {
             if (callbacks_.message) callbacks_.message("Нужны права администратора, перезапускаю");
             if (callbacks_.requestElevation && callbacks_.requestElevation()) {
-                // новый экземпляр уже ждёт, пока мы освободим место
                 if (callbacks_.exitForRelaunch) callbacks_.exitForRelaunch();
                 return;
             }
@@ -192,7 +184,6 @@ void ConnectionController::run(bool connect, bool checked) {
         view_.server = selection.server;
         if (dependencies_.starting) dependencies_.starting();
     } else {
-        // отключил человек — обрыв больше не повод что-то поднимать
         wantConnected_ = false;
         wasRunning_ = false;
         reconnectTry_ = 0;
@@ -206,13 +197,9 @@ void ConnectionController::run(bool connect, bool checked) {
     view_.error.clear();
     publish();
 
-    // На автовыборе отдаём ядру целую группу: дальше оно само меряет задержку и держит
-    // лучший сервер, а если тот отвалится — переключится без нашего участия.
-    std::vector<Server> group = std::move(selection.group);
-    if (connect && group.empty()) group.push_back(selection.server);
-    const Routing routing = selection.state.routing;
-    const Settings settings = selection.state.settings;
-    if (!launch([this, connect, group, routing, settings] {
+    if (connect && selection.group.empty()) selection.group.push_back(selection.server);
+    if (!launch([this, connect, group = std::move(selection.group),
+                 routing = std::move(selection.state.routing), settings = std::move(selection.state.settings)] {
             backend_->stopStats();
             if (connect) backend_->start(group, routing, settings);
             else backend_->stop();
@@ -236,7 +223,7 @@ void ConnectionController::processPending() {
 void ConnectionController::finishPreflight() {
     if (!view_.checking || closing_) return;
     view_.checking = false;
-    // Настройки могли поменяться, пока шла проверка: чужой результат применять нельзя.
+    // Если изменился режим или интерфейс, проверяем новое подключение.
     const Settings settings = dependencies_.select().state.settings;
     if (settings.transport != checkedTransport_ || settings.outboundInterface != checkedInterface_) {
         run(true);
@@ -277,7 +264,7 @@ void ConnectionController::applyCore() {
     if (view_.busy && (core.state == VpnState::Stopped || core.state == VpnState::Stopping)) return;
 
     if (view_.recovering) {
-        // Между попытками трафик держат фильтры, отдельного защитного ядра нет.
+        // Фильтры остаются активными между попытками подключения.
         view_.vpn = VpnState::Starting;
         view_.error = text::wide(core.error);
         publish();
@@ -288,8 +275,6 @@ void ConnectionController::applyCore() {
     view_.error = text::wide(core.error);
 
     if (view_.vpn == VpnState::Running && before != VpnState::Running) {
-        // Про восстановление говорим только если до этого рвалось: иначе это обычное
-        // подключение, и сообщать не о чем.
         if (reconnectTry_ > 0 && callbacks_.notify) callbacks_.notify(L"Связь восстановлена");
         backend_->startStats();
         reconnectTry_ = 0;
@@ -298,40 +283,43 @@ void ConnectionController::applyCore() {
     }
     if (view_.vpn != VpnState::Running && !view_.busy) backend_->stopStats();
 
-    // Ядро могло уйти само: моргнула сеть, отвалился сервер, кончился ключ. Оставлять
-    // человека без туннеля молча нельзя — пробуем поднять обратно, с паузой побольше
-    // на каждой следующей попытке. Если туннель ещё ни разу не поднялся, дело не в
-    // обрыве, а в конфиге или правах: тут переподключение не поможет, показываем ошибку.
+    // Переподключаемся только после обрыва уже работавшей сессии.
     if (view_.vpn == VpnState::Error && wantConnected_ && wasRunning_ && !view_.busy && !retryPending_) {
-        const unsigned delays[] = { 2000, 5000, 15000 };
-        const unsigned attempts = (unsigned)(sizeof(delays) / sizeof(delays[0]));
-        // С включённой защитой сдаваться некуда: трафик всё равно заблокирован,
-        // так что пробуем дальше, пока человек сам не нажмёт отключение.
-        if (reconnectTry_ < attempts || core.guardHeld) {
-            const unsigned delay = delays[reconnectTry_ < attempts ? reconnectTry_ : attempts - 1];
-            reconnectTry_++;
-            applog::line("туннель оборвался, попытка " + std::to_string(reconnectTry_) +
-                         " через " + std::to_string(delay / 1000) + " с");
-            const bool verified = core.guardHeld && core.guardHealthy;
-            const std::string text = verified ? "Связь потеряна. Фильтры защиты остаются включены, переподключаемся"
-                : core.guardHeld ? "Связь потеряна. Защита не подтверждена; подробности в диагностике"
-                : "Соединение потеряно, переподключаемся";
-            if (callbacks_.message) callbacks_.message(text);
-            // только на первой попытке: дальше это был бы спам
-            if (reconnectTry_ == 1 && callbacks_.notify) callbacks_.notify(text::wide(text));
-            scheduleRetry(delay);
-            if (core.guardHeld) {
-                view_.recovering = true;
-                view_.vpn = VpnState::Starting;
-            }
-        } else {
-            applog::line("переподключиться не вышло, ждём человека");
-            wantConnected_ = false;
-            wasRunning_ = false;
-            reconnectTry_ = 0;
-        }
+        retryAfterDrop(core);
     }
     publish();
+}
+
+void ConnectionController::retryAfterDrop(const CoreState& core) {
+    constexpr unsigned delays[] = {2000, 5000, 15000};
+    constexpr unsigned attempts = sizeof(delays) / sizeof(delays[0]);
+    if (reconnectTry_ >= attempts && !core.guardHeld) {
+        applog::line("исчерпаны попытки переподключения");
+        wantConnected_ = false;
+        wasRunning_ = false;
+        reconnectTry_ = 0;
+        return;
+    }
+
+    // Пока фильтры активны, продолжаем попытки с последним интервалом.
+    const unsigned delay = delays[reconnectTry_ < attempts ? reconnectTry_ : attempts - 1];
+    ++reconnectTry_;
+    applog::line("туннель оборвался, попытка " + std::to_string(reconnectTry_) +
+                 " через " + std::to_string(delay / 1000) + " с");
+
+    std::string message = "Соединение потеряно, переподключаемся";
+    if (core.guardHeld) {
+        message = core.guardHealthy
+            ? "Связь потеряна. Фильтры защиты остаются включены, переподключаемся"
+            : "Связь потеряна. Защита не подтверждена; подробности в диагностике";
+    }
+    if (callbacks_.message) callbacks_.message(message);
+    if (reconnectTry_ == 1 && callbacks_.notify) callbacks_.notify(text::wide(message));
+    scheduleRetry(delay);
+    if (core.guardHeld) {
+        view_.recovering = true;
+        view_.vpn = VpnState::Starting;
+    }
 }
 
 void ConnectionController::scheduleRetry(unsigned delayMs) {
@@ -350,14 +338,12 @@ void ConnectionController::cancelRetry() {
 void ConnectionController::onRetryTimer() {
     cancelRetry();
     if (!wantConnected_ || closing_) return;
-    // ядро сейчас занято — подождём и попробуем снова
     if (view_.busy) scheduleRetry(1000);
     else run(true);
 }
 
 void ConnectionController::onResume() {
-    // После сна туннель обычно формально жив, но трафик через него уже не идёт:
-    // маршруты и интерфейсы в системе успели смениться. Проще поднять заново.
+    // После сна переподключаемся с учётом актуальных маршрутов и интерфейсов.
     if (!wantConnected_ || closing_) return;
     applog::line("вернулись из сна, переподключаемся");
     reconnectTry_ = 0;

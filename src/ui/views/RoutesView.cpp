@@ -65,8 +65,7 @@ float RoutesView::draw(ViewContext& c, D2D1_RECT_F area) {
     float y = list.top + p.dp(8.f);
     y = drawMode(c, list, y, width);
     y = drawSiteMode(c, list, y, width);
-    // Готовые наборы говорят "пустить мимо VPN". В режиме, где мимо идет вообще все,
-    // они просто ни о чем, поэтому и не показываем.
+    // Готовые наборы нужны в режиме исключений из VPN.
     if (c.state.routing.siteMode == SiteMode::Bypass) y = drawPresets(c, list, y, width);
     y = drawDomains(c, list, y, width);
     y = drawApps(c, list, y, width, dy);
@@ -192,8 +191,6 @@ float RoutesView::drawDomains(ViewContext& c, D2D1_RECT_F list, float y, float w
     const D2D1_RECT_F box = D2D1::RectF(list.left, y, list.left + width, y + height);
     w::card(c.ui, box);
 
-    // Ширину кнопки берём по её надписи, поле занимает остальное. С числом в разметке
-    // надпись либо резалась многоточием, либо болталась в пустой таблетке.
     const float addWidth = w::buttonWidth(p, L"Добавить", glyph::add, p.dp(48.f));
     const D2D1_RECT_F input = D2D1::RectF(box.left + p.dp(20.f), box.top + p.dp(20.f),
                                          box.right - p.dp(30.f) - addWidth, box.top + p.dp(68.f));

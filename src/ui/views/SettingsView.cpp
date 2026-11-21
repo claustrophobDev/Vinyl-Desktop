@@ -20,9 +20,7 @@ float sectionIntro(ViewContext& c, D2D1_RECT_F list, float y, float width,
     return list.left + rail + p.dp(24.f);
 }
 
-// Кнопка по ширине своего текста, но не дальше limit. Возвращает ширину, чтобы
-// следующую можно было поставить вплотную: ряд кнопок с числами в разметке разъезжается
-// от любой правки надписи.
+// Возвращает ширину кнопки для размещения следующей в ряду.
 float buttonRow(ViewContext& c, float x, float y, float height, float limit,
                 const wchar_t* text, const wchar_t* icon, int id) {
     Painter& p = c.p;
@@ -197,8 +195,6 @@ float SettingsView::drawBackup(ViewContext& c, D2D1_RECT_F list, float y, float 
            D2D1::RectF(card.left + p.dp(54.f), card.top + p.dp(44.f), card.right - p.dp(18.f), card.top + p.dp(66.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
 
-    // Кнопки идут под подписью, а не поверх неё: раньше они считались от низа карточки
-    // и при этой высоте срезали строку описания.
     const float bh = p.dp(42.f);
     const float by = card.bottom - p.dp(18.f) - bh;
     float bx = card.left + p.dp(18.f);
@@ -219,8 +215,6 @@ float SettingsView::drawLog(ViewContext& c, D2D1_RECT_F list, float y, float wid
            D2D1::RectF(card.left + p.dp(22.f), card.top + p.dp(43.f), card.right - p.dp(380.f), card.top + p.dp(63.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
 
-    // Журналов два, и полезны оба: в одном соединения и обрывы, в другом — почему
-    // программа выбрала такой порт, режим и сервер.
     w::segmented(c.ui, D2D1::RectF(card.left + p.dp(18.f), card.top + p.dp(74.f),
                                    card.left + p.dp(18.f) + std::min(p.dp(260.f), width * .36f),
                                    card.top + p.dp(112.f)),
