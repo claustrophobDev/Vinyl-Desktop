@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@ struct Adapter {
     bool up = false;
     bool gateway = false;   // через него уходит маршрут по умолчанию
     std::wstring alias;     // имя для route.default_interface, а не описание драйвера
+    std::uint32_t gatewayV4 = 0;
 };
 
 struct Snapshot {
@@ -57,6 +59,8 @@ std::vector<Check> preflight(const Snapshot& snapshot, bool tunnelMode,
                              bool corePresent, bool wintunPresent, const std::wstring& selectedInterface = {});
 // Свежий снимок и наличие файлов рядом с программой; систему не изменяет.
 std::vector<Check> checkConnection(bool tunnelMode, const std::wstring& selectedInterface = {});
+std::vector<Check> checkConnection(const Snapshot& snapshot, bool tunnelMode,
+                                   const std::wstring& selectedInterface = {});
 
 // снимок человеческими строками: одни и те же и в журнал, и на консоль
 std::vector<std::string> describe(const Snapshot& snapshot);

@@ -46,32 +46,61 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # вся логика без окон, чтобы ее можно было прогнать отдельной консольной утилитой
 add_library(vinyl_core STATIC
     src/core/Flags.cpp
+    src/core/GeoDat.cpp
     src/core/LinkParser.cpp
+    src/core/Provider.cpp
     src/core/ProxyUri.cpp
+    src/core/Qr.cpp
+    src/core/RoutingProfile.cpp
     src/core/SingBoxConfig.cpp
     src/core/Text.cpp
+    src/core/XrayConfig.cpp
     src/core/XrayJson.cpp
     src/data/Models.cpp
+    src/data/FeatureSettings.cpp
     src/data/Storage.cpp
     src/net/Host.cpp
     src/net/Http.cpp
     src/net/Ping.cpp
+    src/net/Resolve.cpp
     src/net/Update.cpp
     src/net/Whoami.cpp
+    src/vpn/DelayTest.cpp
+    src/vpn/Groove.cpp
+    src/vpn/ServerAddresses.cpp
     src/vpn/Stats.cpp
     src/vpn/SystemProxy.cpp
     src/vpn/Tunnel.cpp
     src/vpn/TrafficGuard.cpp
+    src/vpn/XraySidecar.cpp
     src/app/AppModel.cpp
     src/app/ConnectionController.cpp
+    src/app/Diagnostics.cpp
+    src/app/ProgramSession.cpp
+    src/app/Wifi.cpp
     src/app/Autostart.cpp
     src/app/Elevation.cpp
     src/app/Env.cpp
+    src/app/GeoFiles.cpp
     src/app/Install.cpp
+    src/app/DeckInstall.cpp
     src/app/Log.cpp
+    src/app/NetWatch.cpp
     src/app/Paths.cpp
     src/app/Processes.cpp
+    src/app/Report.cpp
+    src/app/Updater.cpp
 )
+
+# Версию для запроса подписки берём из того же файла, что и упаковщик.
+set(VINYL_INSTALL_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/src/app/Install.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VINYL_INSTALL_HEADER}")
+file(STRINGS "${VINYL_INSTALL_HEADER}" VINYL_VERSION_LINE REGEX "kVersion =")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" VINYL_HTTP_VERSION "${VINYL_VERSION_LINE}")
+if(NOT VINYL_HTTP_VERSION)
+    message(FATAL_ERROR "Cannot read kVersion from src/app/Install.h")
+endif()
+set_source_files_properties(src/net/Http.cpp PROPERTIES COMPILE_DEFINITIONS "VINYL_HTTP_VERSION=L\"${VINYL_HTTP_VERSION}\"")
 
 target_include_directories(vinyl_core PUBLIC
     src
@@ -89,27 +118,40 @@ target_compile_definitions(vinyl_core PUBLIC
 target_compile_options(vinyl_core PUBLIC /utf-8 /Zc:__cplusplus /W4 /permissive-)
 
 target_link_libraries(vinyl_core PUBLIC bcrypt shlwapi shell32 ole32 oleaut32 advapi32 winhttp ws2_32
-                                        iphlpapi taskschd secur32 wininet fwpuclnt)
+                                        iphlpapi taskschd secur32 wininet fwpuclnt wintrust crypt32 version windowsapp)
 
 configure_file(res/app.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/app.manifest @ONLY)
 
 add_executable(vinyl WIN32
     src/main.cpp
     src/ui/Clipboard.cpp
+    src/ui/DesktopShell.cpp
+    src/ui/CommandPalette.cpp
+    src/ui/StreamView.cpp
     src/ui/FlagPainter.cpp
     src/ui/Format.cpp
     src/ui/MainWindow.cpp
     src/ui/Painter.cpp
     src/ui/TextInput.cpp
+    src/ui/Theme.cpp
     src/ui/Tray.cpp
     src/ui/Widgets.cpp
+    src/ui/Atmosphere.cpp
+    src/ui/Sakura.cpp
     src/ui/views/ConnectionsView.cpp
+    src/ui/views/DiagnosticsView.cpp
+    src/ui/views/MiniView.cpp
+    src/ui/views/ToolsView.cpp
     src/ui/views/HomeView.cpp
     src/ui/views/RoutesView.cpp
     src/ui/views/ServersView.cpp
     src/ui/views/SettingsView.cpp
+    src/ui/views/SupportView.cpp
     res/app.rc
+    res/sakura_art.rc
 )
+set_property(SOURCE res/sakura_art.rc PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/res/sakura-night.jpg;${CMAKE_CURRENT_SOURCE_DIR}/res/sakura-label.png")
 
 # Манифест лежит ресурсом внутри app.rc, поэтому линковщику свой делать не надо.
 # rc.exe ищет app.manifest в каталоге сборки, туда его кладет configure_file выше.
@@ -119,6 +161,8 @@ target_link_options(vinyl PRIVATE "/MANIFEST:NO")
 target_link_libraries(vinyl PRIVATE
     vinyl_core
     d2d1
+    d3d11
+    dxgi
     dwrite
     windowscodecs
     dwmapi
@@ -152,6 +196,17 @@ else()
     message(STATUS "Нет ядра в ${VINYL_CORE_DIR}: тесты ядра будут пропущены")
 endif()
 
+# Xray рядом с sing-box: для серверов REALITY, XHTTP и mKCP. Тесты моста без него пропускаются.
+set(VINYL_XRAY_DIR "${VINYL_DEPS_DIR}/xray-26.10.21-windows-${VINYL_MANIFEST_ARCH}"
+    CACHE PATH "папка с xray.exe для тестов моста")
+if(EXISTS "${VINYL_XRAY_DIR}/xray.exe")
+    add_custom_command(TARGET vinyl_check POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:vinyl_check>/core"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${VINYL_XRAY_DIR}/xray.exe" "$<TARGET_FILE_DIR:vinyl_check>/core/")
+else()
+    message(STATUS "Нет Xray в ${VINYL_XRAY_DIR}: тесты XHTTP и mKCP будут пропущены")
+endif()
+
 # сторож слоев: следит, чтобы логика не начала тянуть заголовки интерфейса
 add_test(NAME layers COMMAND powershell -ExecutionPolicy Bypass -File
          "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-layers.ps1")
@@ -166,9 +221,15 @@ add_test(NAME build_tools COMMAND powershell -NoProfile -ExecutionPolicy Bypass 
          "${CMAKE_CURRENT_SOURCE_DIR}/tests/BuildTools.Tests.ps1")
 add_test(NAME release_notes COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
          "${CMAKE_CURRENT_SOURCE_DIR}/tests/ReleaseNotes.Tests.ps1")
-add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp src/ui/TextInput.cpp src/ui/Clipboard.cpp src/ui/Tray.cpp)
-target_link_libraries(vinyl_tests PRIVATE vinyl_core user32)
+add_executable(vinyl_tests tests/UnitTests.cpp src/ui/Format.cpp src/ui/TextInput.cpp src/ui/Clipboard.cpp src/ui/Tray.cpp
+    src/ui/Theme.cpp src/ui/StreamView.cpp)
+target_link_libraries(vinyl_tests PRIVATE vinyl_core user32 gdi32)
 add_test(NAME logic COMMAND vinyl_tests)
+
+add_executable(vinyl_program_tests tests/ProgramSessionTests.cpp)
+target_link_libraries(vinyl_program_tests PRIVATE vinyl_core user32)
+add_test(NAME program_session COMMAND vinyl_program_tests)
+set_tests_properties(program_session PROPERTIES TIMEOUT 15)
 
 # подключение, переподключение и права без ядра: бэкенд подменён
 add_executable(vinyl_connection_tests tests/ConnectionTests.cpp)
@@ -196,21 +257,43 @@ set_tests_properties(core_stress PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 180)
 # Живое ядро без API не означает готовое подключение. Проверка без TUN и системного прокси.
 add_test(NAME core_readiness COMMAND vinyl_check --readiness)
 set_tests_properties(core_readiness PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 60)
+# Api ядра закрыт секретом: без него молчит, с ним отвечает. Сеть машины не нужна.
+add_test(NAME traffic_health COMMAND vinyl_check --traffic-health)
+set_tests_properties(traffic_health PROPERTIES TIMEOUT 45)
+add_test(NAME core_api_secret COMMAND vinyl_check --apisecret)
+set_tests_properties(core_api_secret PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 60)
+# Проверка серверов отдельным ядром на заведомо мёртвых адресах loopback.
+add_test(NAME core_delay_test COMMAND vinyl_check --delay)
+set_tests_properties(core_delay_test PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 60)
+# Конфиги моста к Xray принимают настоящие xray run -test и sing-box check.
+add_test(NAME core_xray_config COMMAND vinyl_check --xray)
+set_tests_properties(core_xray_config PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 60)
+# Сквозь мост без интернета: Xray-"сервер" на loopback с XHTTP, mKCP и VLESS Encryption.
+add_test(NAME core_xray_live COMMAND vinyl_check --xraylive)
+set_tests_properties(core_xray_live PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 120)
+# Профиль маршрутов провайдера: наборы из баз Xray принимает настоящее ядро.
+add_test(NAME core_profile COMMAND vinyl_check --profile)
+set_tests_properties(core_profile PROPERTIES SKIP_RETURN_CODE 2 TIMEOUT 60)
 # Эти проверки используют один конфиг рядом с exe, поэтому параллельно их запускать нельзя.
-set_tests_properties(core_stop core_stress core_readiness PROPERTIES RESOURCE_LOCK vinyl_core_process)
+set_tests_properties(core_stop core_stress core_readiness core_api_secret core_delay_test
+                     core_xray_config core_xray_live core_profile
+                     PROPERTIES RESOURCE_LOCK vinyl_core_process)
 
 add_executable(vinyl_runtime_tests tests/RuntimeTests.cpp)
 target_link_libraries(vinyl_runtime_tests PRIVATE vinyl_core)
 # Тест модели пишет свое состояние рядом с exe, отдельно от настроек приложения.
 set_target_properties(vinyl_runtime_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/runtime")
 add_test(NAME runtime COMMAND vinyl_runtime_tests)
-set_tests_properties(runtime PROPERTIES TIMEOUT 20)
+# занятый файл при обновлении ждём несколько секунд, как и в жизни
+set_tests_properties(runtime PROPERTIES TIMEOUT 45)
 
-add_executable(vinyl_render_tests tests/RenderTests.cpp src/ui/Painter.cpp src/ui/Widgets.cpp src/ui/Format.cpp
+add_executable(vinyl_render_tests tests/RenderTests.cpp src/ui/Painter.cpp src/ui/Theme.cpp src/ui/Widgets.cpp
+    src/ui/CommandPalette.cpp src/ui/TextInput.cpp src/ui/Clipboard.cpp src/ui/DesktopShell.cpp
+    src/ui/Atmosphere.cpp src/ui/Sakura.cpp src/ui/Format.cpp res/sakura_art.rc
     src/ui/FlagPainter.cpp src/ui/views/ServersView.cpp src/ui/views/HomeView.cpp
-    src/ui/views/ConnectionsView.cpp
-    src/ui/views/RoutesView.cpp src/ui/views/SettingsView.cpp)
-target_link_libraries(vinyl_render_tests PRIVATE vinyl_core d2d1 dwrite user32 gdi32 windowscodecs)
+    src/ui/views/ConnectionsView.cpp src/ui/views/DiagnosticsView.cpp src/ui/views/MiniView.cpp src/ui/views/ToolsView.cpp
+    src/ui/views/RoutesView.cpp src/ui/views/SettingsView.cpp src/ui/views/SupportView.cpp)
+target_link_libraries(vinyl_render_tests PRIVATE vinyl_core d2d1 d3d11 dxgi dwrite user32 gdi32 windowscodecs)
 add_test(NAME render COMMAND vinyl_render_tests)
 set_tests_properties(render PROPERTIES TIMEOUT 20)
 add_test(NAME render_snapshots COMMAND vinyl_render_tests --screenshots "${CMAKE_CURRENT_BINARY_DIR}/tests/screenshots")

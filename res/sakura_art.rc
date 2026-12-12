@@ -1,0 +1,4 @@
+#include "sakura_art.h"
+
+IDR_SAKURA_NIGHT RCDATA "sakura-night.jpg"
+IDR_SAKURA_LABEL RCDATA "sakura-label.png"

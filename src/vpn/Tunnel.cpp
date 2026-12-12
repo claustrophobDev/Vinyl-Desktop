@@ -6,20 +6,29 @@
 #include <wininet.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include <bcrypt.h>
 
 #include <fstream>
 
 #include "app/Log.h"
 #include "app/Paths.h"
 #include "core/Errors.h"
+#include "core/GeoDat.h"
 #include "core/LinkParser.h"
+#include "core/RoutingProfile.h"
 #include "core/SingBoxConfig.h"
 #include "core/Text.h"
 #include "net/Http.h"
 #include "net/Host.h"
+#include "vpn/ServerAddresses.h"
 #include "vpn/SystemProxy.h"
 
 namespace {
+
+// Входы моста к Xray. Свой диапазон, подальше от api и прокси, и отдельный от
+// проверки серверов: та может работать одновременно с туннелем.
+constexpr int kXrayPort = 23180;
+constexpr int kXrayPortSpan = 2000;
 
 // пока шлем ctrl+break, это событие прилетает и нам. обработчик, который вернул TRUE,
 // считается отработавшим, и винда нас не закрывает
@@ -76,6 +85,25 @@ std::string explainCoreError() {
     if (raw.find("already exists") != std::string::npos) {
         return "Адрес туннеля занят другим VPN-клиентом. Отключите его и попробуйте снова";
     }
+    // Ошибки разбора выхода почти всегда значат битый или устаревший ключ сервера.
+    const std::string lower = text::lower(raw);
+    if (lower.find("uuid") != std::string::npos) {
+        return "У сервера неверный ключ доступа (UUID). Обновите подписку или выберите другой сервер";
+    }
+    if (lower.find("public_key") != std::string::npos || lower.find("public key") != std::string::npos ||
+        lower.find("short_id") != std::string::npos) {
+        return "У сервера неверные параметры Reality. Обновите подписку или выберите другой сервер";
+    }
+    if (lower.find("unknown transport") != std::string::npos || lower.find("unsupported transport") != std::string::npos ||
+        lower.find("unknown outbound type") != std::string::npos) {
+        return "Ядро не поддерживает протокол этого сервера. Выберите другой сервер";
+    }
+    if (lower.find("rule-set") != std::string::npos || lower.find("rule_set") != std::string::npos) {
+        return "Не загрузились готовые списки сайтов из папки geo. Переустановите Vinyl или выключите наборы в маршрутах";
+    }
+    if (lower.find("decode config") != std::string::npos || lower.find("unknown field") != std::string::npos) {
+        return "Ядро не приняло настройки этого сервера. Обновите подписку; если не поможет — пришлите отчёт из диагностики";
+    }
     if (raw.empty()) return "Ядро не запустилось, подробности в data\\core.log";
 
     // оставляем только текст после метки уровня
@@ -89,6 +117,20 @@ std::string explainCoreError() {
     }
     if (tail.size() > 160) tail = tail.substr(0, 160) + "…";
     return tail.empty() ? "Ядро не запустилось, подробности в data\\core.log" : tail;
+}
+
+// 128 бит из системного генератора, в hex: такой секрет не подобрать перебором
+// за время одного сеанса, а в заголовок он ложится без экранирования.
+std::string randomSecret() {
+    unsigned char bytes[16] = {};
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) return {};
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    for (unsigned char b : bytes) {
+        out.push_back(hex[b >> 4]);
+        out.push_back(hex[b & 15]);
+    }
+    return out;
 }
 
 bool writeConfig(const std::string& config, std::string& error) {
@@ -122,6 +164,11 @@ std::string Tunnel::message() const {
     return message_;
 }
 
+std::string Tunnel::apiSecret() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return apiSecret_;
+}
+
 void Tunnel::setState(VpnState state, const std::string& message) {
     std::function<void(VpnState, const std::string&)> callback;
     {
@@ -149,9 +196,39 @@ std::string readyGeoDir() {
     return text::narrow(dir);
 }
 
+// Наборы включённого профиля маршрутов, которые уже собраны. Чего нет — профиль пока
+// обходится без этого: подключиться важнее, чем дождаться базы провайдера.
+SingBoxConfig::ProfileFiles readyProfileFiles(const Routing& routing) {
+    SingBoxConfig::ProfileFiles files;
+    const RoutingProfile* profile = routing.active();
+    if (!profile) return files;
+    const std::wstring dir = paths::routingProfileDir(profile->name);
+    files.dir = text::narrow(dir);
+    std::vector<std::string> missing;
+    auto look = [&](const char* kind, const std::set<std::string>& names) {
+        for (const std::string& name : names) {
+            const std::wstring path = dir + L"\\" + text::wide(geodat::fileName(kind, name));
+            WIN32_FILE_ATTRIBUTE_DATA info{};
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) && (info.nFileSizeLow > 0 || info.nFileSizeHigh > 0)) {
+                files.ready.insert(std::string(kind) + ":" + name);
+            } else {
+                missing.push_back(std::string(kind) + ":" + name);
+            }
+        }
+    };
+    look("geosite", routing::geositeCategories(*profile));
+    look("geoip", routing::geoipCodes(*profile));
+    if (!missing.empty()) {
+        applog::line("профиль маршрутов «" + profile->name + "»: пока без " + std::to_string(missing.size()) +
+                     " списков, базы ещё не собраны");
+    }
+    return files;
+}
+
 } // namespace
 
-bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings) {
+bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings,
+                   bool failover, const Server* relay) {
     if (servers.empty()) {
         stop(false);
         setState(VpnState::Error, "Сервер не выбран");
@@ -179,6 +256,10 @@ bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, c
     SingBoxConfig::Ports ports;
     const bool protect = actual.transport == Transport::Tunnel && actual.killSwitch;
     if (protect) ports.tunName = "Vinyl-" + std::to_string(GetCurrentProcessId());
+    // При смене сервера старое ядро ещё живо и держит свои порты: «занят» про них —
+    // не новость, а шум в журнале при каждом переключении.
+    const bool ownCoreAlive = process_ && WaitForSingleObject(process_, 0) != WAIT_OBJECT_0;
+    const int previousApi = apiPort_.load();
     ports.clashApi = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
     if (actual.transport == Transport::Proxy) {
         ports.proxy = net::freePort(SingBoxConfig::kProxyPort, SingBoxConfig::kPortRange);
@@ -188,20 +269,28 @@ bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, c
         setState(VpnState::Error, "Все порты заняты другими программами");
         return false;
     }
-    if (ports.clashApi != SingBoxConfig::kClashApiPort) {
+    if (ports.clashApi != SingBoxConfig::kClashApiPort && !(ownCoreAlive && previousApi == SingBoxConfig::kClashApiPort)) {
         applog::line("порт api занят, берем " + std::to_string(ports.clashApi));
     }
-    if (ports.proxy != SingBoxConfig::kProxyPort) {
+    if (ports.proxy != SingBoxConfig::kProxyPort && !ownCoreAlive) {
         applog::line("порт прокси занят, берем " + std::to_string(ports.proxy));
     }
     apiPort_.store(ports.clashApi);
+    ports.apiSecret = randomSecret();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        apiSecret_ = ports.apiSecret;
+    }
 
     // Собираем группу автовыбора. Участником может стать не каждый: wireguard в sing-box
     // живет отдельной секцией и в группу не умеет, а часть ссылок ядро просто не понимает.
+    // Серверы через Xray участвуют на общих правах, если xray.exe на месте.
+    const bool haveXray = XraySidecar::available();
     SingBoxConfig::Target target;
-    if (servers.size() > 1) {
+    if (servers.size() > 1 && !relay) {
         for (const Server& item : servers) {
             if (!item.unsupported.empty()) continue;
+            if (!item.xray.empty() && !haveXray) continue;
             try {
                 Proxy member = LinkParser::toProxy(item.link, item.id);
                 if (member.isEndpoint) continue;
@@ -212,12 +301,68 @@ bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, c
         }
         // один участник — это уже не группа, смысла в замерах нет
         if (target.group.size() < 2) target.group.clear();
+        // Страховка держится за выбранный сервер: если он сам в группу не годится
+        // (wireguard, нет Xray), подключаем его одного, как раньше.
+        if (failover && (target.group.empty() || target.group.front().tag != server.id)) target.group.clear();
+        target.failover = failover && !target.group.empty();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failoverTags_.clear();
+        if (target.failover) {
+            for (const SingBoxConfig::GroupMember& member : target.group) failoverTags_.push_back(member.tag);
+        }
     }
 
     std::string config;
+    XrayConfig::Bridge bridge;
     try {
-        if (target.group.empty()) target.single = LinkParser::toProxy(server.link);
-        config = SingBoxConfig::build(target, routing, actual, ports, readyGeoDir());
+        if (target.group.empty()) {
+            target.single = server.directTransport ? *server.directTransport : LinkParser::toProxy(server.link);
+            if (server.directTransport) applog::line("Подключаемся через XHTTP на том же IP выбранного сервера");
+        }
+        if (relay) {
+            if (relay->id == server.id || relay->link == server.link || !relay->unsupported.empty()) {
+                throw NotSupportedError("Выберите другой промежуточный сервер");
+            }
+            target.relay = LinkParser::toProxy(relay->link, SingBoxConfig::kRelayTag);
+        }
+
+        std::vector<Proxy*> proxies;
+        if (target.group.empty()) proxies.push_back(&target.single);
+        for (SingBoxConfig::GroupMember& member : target.group) proxies.push_back(&member.proxy);
+        if (relay) proxies.push_back(&target.relay);
+        // Адреса серверов узнаём сами, а не через DNS провайдера связи: см. net/Resolve.h.
+        ports.serverAddresses = serveraddr::resolve(std::vector<const Proxy*>(proxies.begin(), proxies.end()), 2500);
+
+        // Каждому серверу через Xray — свой socks-вход, и ещё один вход у sing-box,
+        // через который Xray сам выходит в сеть.
+        std::vector<Proxy*> viaXray;
+        for (Proxy* proxy : proxies) {
+            if (proxy->xray.is_null()) continue;
+            XrayConfig::pinAddress(proxy->xray, ports.serverAddresses);
+            viaXray.push_back(proxy);
+        }
+        const bool relayThroughXray = relay && !target.single.xray.is_null();
+        if (relay && !relayThroughXray) target.single.json["detour"] = SingBoxConfig::kRelayTag;
+        if (!viaXray.empty()) {
+            if (!haveXray) throw NotSupportedError("Рядом с программой нет core\\xray.exe: без него серверы REALITY, XHTTP и mKCP не работают");
+            const size_t egressPorts = relayThroughXray ? 2 : 1;
+            const std::vector<int> xrayPorts = net::freePorts(kXrayPort, kXrayPortSpan, viaXray.size() + egressPorts);
+            if (xrayPorts.empty()) throw NotSupportedError("Все порты для Xray заняты другими программами");
+            bridge.password = randomSecret();
+            bridge.egressPort = xrayPorts.front();
+            if (relayThroughXray) bridge.relayEgressPort = xrayPorts[1];
+            bridge.spare.assign(xrayPorts.begin() + static_cast<std::ptrdiff_t>(egressPorts), xrayPorts.end());
+            for (Proxy* proxy : viaXray) {
+                const bool final = proxy == &target.single;
+                bridge.attach(*proxy, final ? LinkParser::kProxyTag : proxy->xray.value("tag", ""),
+                              final && relayThroughXray);
+            }
+            target.xrayEgress = XrayConfig::egressInbound(bridge);
+            if (relayThroughXray) target.xrayRelayEgress = XrayConfig::egressInbound(bridge, true);
+        }
+        config = SingBoxConfig::build(target, routing, actual, ports, readyGeoDir(), readyProfileFiles(routing));
     } catch (const std::exception& e) {
         stop(false);
         setState(VpnState::Error, e.what());
@@ -237,13 +382,25 @@ bool Tunnel::start(const std::vector<Server>& servers, const Routing& routing, c
     }
     if (!startConfig(config, true, ports.clashApi,
                      actual.transport == Transport::Proxy ? ports.proxy : 0,
-                     protect ? text::wide(ports.tunName) : std::wstring())) return false;
+                     protect ? text::wide(ports.tunName) : std::wstring(),
+                     bridge.empty() ? nullptr : &bridge)) return false;
     if (target.group.empty()) {
-        applog::line("сервер " + server.host + ":" + std::to_string(server.port));
+        applog::line("сервер " + server.host + ":" + std::to_string(server.port) +
+                     (server.xray.empty() ? "" : " через Xray (" + server.xray + ")") +
+                     (relay ? ", промежуточный профиль: " + relay->name : ""));
+    } else if (target.failover) {
+        applog::line("сервер " + server.host + ":" + std::to_string(server.port) +
+                     (server.xray.empty() ? "" : " через Xray (" + server.xray + ")") +
+                     ", запасных: " + std::to_string(target.group.size() - 1));
     } else {
         applog::line("автовыбор из " + std::to_string(target.group.size()) + ", ядро переключает само");
     }
     return true;
+}
+
+std::vector<std::string> Tunnel::failoverTags() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return failoverTags_;
 }
 
 bool Tunnel::startBlocking(const Settings& settings) {
@@ -255,6 +412,11 @@ bool Tunnel::startBlocking(const Settings& settings) {
         ports.proxy = net::freePort(SingBoxConfig::kProxyPort, SingBoxConfig::kPortRange);
         ports.clashApi = net::freePort(SingBoxConfig::kClashApiPort, SingBoxConfig::kPortRange);
         if (ports.proxy == 0 || ports.clashApi == 0) return false;
+        ports.apiSecret = randomSecret();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        apiSecret_ = ports.apiSecret;
     }
     if (!startConfig(SingBoxConfig::buildBlocking(actual, ports), actual.transport == Transport::Proxy, ports.clashApi,
                      actual.transport == Transport::Proxy ? ports.proxy : 0)) return false;
@@ -267,25 +429,31 @@ bool Tunnel::waitUntilReady() {
     // конфиг и стянуть геосписки. Раньше мы просто ждали 700 мс и писали "подключено",
     // хотя сайты в этот момент еще не открывались.
     const std::string url = "http://127.0.0.1:" + std::to_string(apiPort_.load()) + "/version";
+    const std::string secret = apiSecret();
     const ULONGLONG deadline = GetTickCount64() + 8000;
 
     for (;;) {
         if (stopping_.load()) return false;
-        if (http::get(url, &stopping_, 700).ok) return true;
+        if (http::get(url, &stopping_, 700, http::RequestProfile::General, secret).ok) return true;
         if (GetTickCount64() >= deadline) return false;
         // ждем на процессе, а не спим: если ядро умрет, выйдем сразу
         if (WaitForSingleObject(process_, 150) == WAIT_OBJECT_0) return false;
     }
 }
 
-bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int apiPort) {
+bool Tunnel::startWithConfig(const std::string& config, bool waitForApi, int apiPort, const std::string& secret) {
     // Конфиги проверялки не меняют системный прокси. Владение нельзя угадывать по
     // JSON: сессию открывает только start()/startBlocking() в режиме Proxy.
+    {
+        // У готового конфига свой секрет или никакого: старый ему не подходит.
+        std::lock_guard<std::mutex> lock(mutex_);
+        apiSecret_ = secret;
+    }
     return startConfig(config, waitForApi, apiPort, 0);
 }
 
 bool Tunnel::startConfig(const std::string& config, bool waitForApi, int apiPort, int proxyPort,
-                         const std::wstring& guardedTun) {
+                         const std::wstring& guardedTun, const XrayConfig::Bridge* bridge) {
     if (apiPort > 0) apiPort_.store(apiPort);
     if (!stop(false)) return false;
     if (ownedProxy_) {
@@ -314,6 +482,21 @@ bool Tunnel::startConfig(const std::string& config, bool waitForApi, int apiPort
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
         setState(VpnState::Error, "Рядом с программой нет папки core с sing-box.exe");
         return false;
+    }
+
+    // Xray поднимаем первым: группа автовыбора начинает мерить серверы сразу после
+    // старта ядра, и закрытый вход выглядел бы для неё мёртвым сервером.
+    if (bridge != nullptr && !bridge->empty()) {
+        // В группе сервер, который Xray не принял, просто выпадает: остальные работают.
+        // Одиночный сервер выпасть не может, тогда это ошибка подключения.
+        std::vector<std::string> rejected;
+        const bool group = bridge->members.size() > 1 || bridge->members.front().tag != LinkParser::kProxyTag;
+        if (!xray_.start(*bridge, paths::xrayConfigFile(), paths::xrayLogFile(), &stopping_, error,
+                         group ? &rejected : nullptr)) {
+            setState(VpnState::Error, error);
+            return false;
+        }
+        if (!rejected.empty()) applog::line("серверов, которые Xray не принял: " + std::to_string(rejected.size()));
     }
 
     // весь вывод ядра пишем в свой файл, иначе он просто теряется.
@@ -480,9 +663,17 @@ void Tunnel::watch() {
     // stop() должен завершаться даже если Windows не смогла прибить процесс.
     // Дескриптор остается открыт до join(), поэтому ожидание не гоняется с closeProcess().
     ULONGLONG checkedGuard = GetTickCount64();
+    // Xray ждём вместе с ядром: без него серверы REALITY, XHTTP и mKCP — тупик, хоть ядро и живо.
+    const HANDLE watched[] = { process_, xray_.process() };
+    const DWORD count = watched[1] != nullptr ? 2 : 1;
+    bool xrayDied = false;
     while (!stopping_.load()) {
-        DWORD result = WaitForSingleObject(process_, 100);
+        DWORD result = WaitForMultipleObjects(count, watched, FALSE, 100);
         if (result == WAIT_OBJECT_0) break;
+        if (count == 2 && result == WAIT_OBJECT_0 + 1) {
+            xrayDied = true;
+            break;
+        }
         if (result != WAIT_TIMEOUT) return;
         if (guardHeld_.load() && GetTickCount64() - checkedGuard >= 1000) {
             checkedGuard = GetTickCount64();
@@ -495,10 +686,10 @@ void Tunnel::watch() {
     }
     if (stopping_.load()) return;
 
-    // сюда попадаем только если ядро отвалилось само
+    // сюда попадаем только если ядро или Xray отвалились сами
     DWORD code = 1;
-    GetExitCodeProcess(process_, &code);
-    applog::line("ядро неожиданно завершилось, код " + std::to_string(code));
+    GetExitCodeProcess(xrayDied ? watched[1] : process_, &code);
+    applog::line(std::string(xrayDied ? "xray" : "ядро") + " неожиданно завершился, код " + std::to_string(code));
     if (guardHeld_.load()) {
         std::string error;
         const bool blocked = guard_.block(error);
@@ -512,7 +703,8 @@ void Tunnel::watch() {
     // Здесь нельзя звать stop(): он ждёт этот же watcher. Настройки возвращаем
     // отдельно и до Error, чтобы UI не начал retry поверх старого снимка.
     restoreOwnedProxy();
-    setState(VpnState::Error, "Ядро остановилось само, смотри data\\core.log");
+    setState(VpnState::Error, xrayDied ? "Xray остановился сам, смотри data\\xray.log"
+                                       : "Ядро остановилось само, смотри data\\core.log");
 }
 
 bool Tunnel::askToStop() {
@@ -555,7 +747,9 @@ bool Tunnel::stop(bool releaseGuard) {
         bool asked = askToStop();
         if (asked && WaitForSingleObject(process_, 5000) == WAIT_OBJECT_0) {
             gracefulStop_.store(true);
-            applog::line("ядро закрылось само");
+            // Мы сами попросили его закрыться — раньше это писалось как «закрылось само»
+            // и выглядело падением ядра при каждой смене сервера.
+            applog::line("ядро закрылось по запросу");
         } else {
             gracefulStop_.store(false);
             applog::line(asked ? "ядро не закрылось за 5 секунд, прибиваем" : "ядро прибиваем сразу");
@@ -601,6 +795,7 @@ void Tunnel::restoreOwnedProxy() {
 }
 
 void Tunnel::closeProcess() {
+    xray_.stop();
     if (process_) {
         CloseHandle(process_);
         process_ = nullptr;

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -23,12 +24,14 @@ struct CoreState {
     bool guardHealthy = false;
 };
 
-// В тестах заменяет ядро, фильтры WFP и системный прокси.
+// Граница нужна для проверки обрывов и отказов без запуска ядра, WFP и системного прокси.
 class Backend {
 public:
     virtual ~Backend() = default;
     virtual void observe(std::function<void()> wake) = 0;
-    virtual void start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings) = 0;
+    // failover: servers — выбранный сервер и его запасные (страховка), а не группа автовыбора.
+    virtual void start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings,
+                       bool failover, const Server* relay) = 0;
     virtual void stop() = 0;
     virtual CoreState read() const = 0;
     virtual void startStats() = 0;
@@ -41,6 +44,10 @@ struct Selection {
     Server server;
     std::vector<Server> group;
     bool available = false;
+    std::optional<Server> relay;
+    std::wstring relayError;
+    // group — выбранный сервер и запасные за ним, а не участники автовыбора
+    bool failover = false;
 };
 
 struct Dependencies {
@@ -69,7 +76,7 @@ struct Callbacks {
     // Только wake вызывается из фоновых потоков. Остальные — из оконного потока.
     std::function<void()> wake;
     std::function<void(const Snapshot&)> changed;
-    // Возвращает false, если таймер создать не удалось.
+    // false, если Windows не дала таймер: тогда сами скажем, что восстановления не будет
     std::function<bool(unsigned)> retryTimer;
     std::function<void()> cancelTimer;
     std::function<void(const std::string&)> message;
@@ -101,13 +108,13 @@ public:
     void processPending();
     void onRetryTimer();
     void onResume();
+    void onNetworkChanged();
     void shutdown();
 
 private:
     void run(bool connect, bool checked = false);
     void finishPreflight();
     void applyCore();
-    void retryAfterDrop(const connection::CoreState& core);
     void publish();
     void wake();
     bool launch(std::function<void()> work);
@@ -125,10 +132,13 @@ private:
     std::atomic<bool> coreChanged_{false};
     // Результат рабочего потока читается только после join.
     std::vector<env::Check> pendingChecks_;
+    // проверку запустили при живом нашем туннеле: «активен туннель» — про него самого
+    bool ownTunnel_ = false;
     Transport checkedTransport_ = Transport::Tunnel;
     std::string checkedInterface_;
     bool wantConnected_ = false;
     bool wasRunning_ = false;
     bool retryPending_ = false;
+    bool disconnectPending_ = false;
     unsigned reconnectTry_ = 0;
 };

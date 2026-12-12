@@ -68,16 +68,25 @@ inline const wchar_t* paste      = L"\xE77F";
 inline const wchar_t* minimize   = L"\xE921";
 inline const wchar_t* maximize   = L"\xE922";
 inline const wchar_t* restore    = L"\xE923";
+inline const wchar_t* pin        = L"\xE718";
 inline const wchar_t* stopwatch  = L"\xE916";
+inline const wchar_t* diagnostics = L"\xE9D9";
+inline const wchar_t* computer   = L"\xE7F4";
 inline const wchar_t* star       = L"\xE734";
 inline const wchar_t* starFill   = L"\xE735";
+inline const wchar_t* info       = L"\xE946";
+inline const wchar_t* help       = L"\xE897";
+inline const wchar_t* heart      = L"\xEB51";
+inline const wchar_t* edit       = L"\xE70F";
+inline const wchar_t* link       = L"\xE71B";
+inline const wchar_t* warning    = L"\xE7BA";
 } // namespace glyph
 
 namespace w {
 
 // размеры как в мобильной верстке
-const float kCardRadius = 20.f;
-const float kRowRadius = 15.f;
+const float kCardRadius = 12.f;
+const float kRowRadius = 10.f;
 const float kFieldHeight = 48.f;
 const float kAvatar = 44.f;
 

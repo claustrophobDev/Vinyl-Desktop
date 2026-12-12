@@ -38,11 +38,13 @@ class FakeBackend : public connection::Backend {
 public:
     void observe(std::function<void()> wake) override { wake_ = std::move(wake); }
 
-    void start(const std::vector<Server>& servers, const Routing&, const Settings&) override {
+    void start(const std::vector<Server>& servers, const Routing&, const Settings&, bool failover, const Server* relay) override {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             starts++;
             lastGroup = servers;
+            lastFailover = failover;
+            lastRelay = relay ? relay->id : std::string();
             core_.state = afterStart;
             core_.error = afterStart == VpnState::Error ? "ядро не поднялось" : "";
             core_.guardHeld = guard;
@@ -86,6 +88,8 @@ public:
     std::atomic<int> statsStarts{ 0 };
     std::atomic<int> statsStops{ 0 };
     std::vector<Server> lastGroup;
+    bool lastFailover = false;
+    std::string lastRelay;
 
 private:
     mutable std::mutex mutex_;
@@ -223,8 +227,43 @@ void testHappyPath() {
     CHECK(h.view().server.id == "srv-1");
     // одиночный сервер уходит в ядро сам, если группы нет
     CHECK(h.core->lastGroup.size() == 1);
+    CHECK(!h.core->lastFailover);
     CHECK(h.messages.empty());
     CHECK(h.changes > 0);
+}
+
+void testFailoverSelection() {
+    group("страховка: выбранный сервер и запасные уходят в ядро вместе");
+    Harness h;
+    Server spare;
+    spare.id = "srv-2";
+    spare.name = "Amsterdam Hy2s";
+    h.selection.group = { h.selection.server, spare };
+    h.selection.failover = true;
+    h.connectAndSettle();
+    CHECK(h.view().vpn == VpnState::Running);
+    CHECK(h.core->lastFailover);
+    CHECK(h.core->lastGroup.size() == 2);
+    CHECK(h.core->lastGroup.size() == 2 && h.core->lastGroup[0].id == "srv-1");
+    // запомнили выбранный, а не запасной
+    CHECK(h.connectedIds.size() == 1 && h.connectedIds[0] == "srv-1");
+}
+
+void testRelaySelection() {
+    group("промежуточный профиль не заменяет конечный");
+    Harness h;
+    h.selection.relay.emplace();
+    h.selection.relay->id = "relay-from-another-subscription";
+    h.connectAndSettle();
+    CHECK(h.view().vpn == VpnState::Running);
+    CHECK(h.core->lastRelay == "relay-from-another-subscription");
+    CHECK(h.core->lastGroup.size() == 1 && h.core->lastGroup.front().id == "srv-1");
+
+    h.selection.relay.reset();
+    h.selection.relayError = L"Промежуточный сервер недоступен";
+    h.connectAndSettle();
+    CHECK(h.view().vpn == VpnState::Running);
+    CHECK(h.core->starts == 1);
 }
 
 void testNoServer() {
@@ -334,7 +373,7 @@ void testReconnect() {
     CHECK(h.timers.size() == 1 && h.timers[0] == 2000);
     CHECK(h.said("Соединение потеряно, переподключаемся"));
     CHECK(h.notifies.size() == 1);
-    CHECK(h.view().vpn == VpnState::Error);
+    CHECK(h.view().recovering);
 
     h.controller->onRetryTimer();
     h.settle();
@@ -348,26 +387,43 @@ void testReconnect() {
     CHECK(h.timers.size() == 2 && h.timers[1] == 2000);
 }
 
-void testGiveUp() {
-    group("без защиты сдаёмся после трёх попыток");
+void testLongOutage() {
     Harness h;
     h.connectAndSettle();
     h.core->afterStart = VpnState::Error;
     h.core->crash();
     h.settle();
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         h.controller->onRetryTimer();
         h.settle();
     }
-    CHECK(h.timers.size() == 3);
-    CHECK(h.timers.size() == 3 && h.timers[0] == 2000 && h.timers[1] == 5000 && h.timers[2] == 15000);
-    CHECK(h.core->starts == 4);
-    // сдались: таймер больше не ставим, и следующий его срабатывание ничего не поднимает
+    const std::vector<unsigned> delays{2000, 5000, 15000, 60000, 60000};
+    CHECK(h.timers == delays);
+    CHECK(h.notifies.size() == 1);
+    h.checks = {{"interface_unavailable", env::Severity::Error, env::Action::None, L"Нет Wi-Fi", L""}};
     h.controller->onRetryTimer();
     h.settle();
-    CHECK(h.core->starts == 4);
-    // уведомление в трей только на первой попытке
-    CHECK(h.notifies.size() == 1);
+    CHECK(h.view().recovering);
+    CHECK(h.timers.back() == 60000);
+    h.checks.clear();
+    h.core->afterStart = VpnState::Running;
+    h.controller->onNetworkChanged();
+    h.settle();
+    CHECK(h.view().vpn == VpnState::Running);
+    CHECK(h.connectedIds.size() == 2 && h.connectedIds.front() == h.connectedIds.back());
+    h.controller->onRetryTimer();
+    h.settle();
+    CHECK(h.core->starts == 6);
+
+    h.core->crash();
+    h.settle();
+    h.controller->toggle();
+    h.settle();
+    h.controller->onNetworkChanged();
+    h.controller->onRetryTimer();
+    h.settle();
+    CHECK(h.view().vpn == VpnState::Stopped);
+    CHECK(h.core->starts == 6);
 }
 
 void testNoRetryBeforeRunning() {
@@ -433,21 +489,35 @@ void testTimers() {
     Harness resume;
     resume.connectAndSettle();
     resume.controller->onResume();
-    CHECK(!resume.timers.empty() && resume.timers.back() == 3000);
+    CHECK(resume.timers.empty());
+    CHECK(resume.core->starts == 1);
 
     // после сна, если человек не просил подключения, ничего не делаем
     Harness idle;
     idle.controller->onResume();
     CHECK(idle.timers.empty());
 
-    // таймер сработал, пока идёт проверка: переносим, а не лезем вторым потоком
+    // Запоздалое сообщение таймера во время ручного подключения.
     Harness busy;
     busy.connectAndSettle();
     busy.controller->connect();
     busy.controller->onRetryTimer();
-    CHECK(!busy.timers.empty() && busy.timers.back() == 1000);
+    CHECK(busy.timers.empty());
     busy.settle();
     CHECK(busy.core->starts == 2);
+
+    Harness cancelled;
+    cancelled.connectAndSettle();
+    cancelled.core->crash();
+    cancelled.settle();
+    cancelled.controller->onNetworkChanged();
+    cancelled.controller->disconnect();
+    cancelled.settle();
+    cancelled.controller->onNetworkChanged();
+    cancelled.controller->onRetryTimer();
+    cancelled.settle();
+    CHECK(cancelled.core->starts == 1);
+    CHECK(cancelled.view().vpn == VpnState::Stopped);
 
     // Windows не дала таймер — говорим человеку, а не молчим
     Harness broken;
@@ -483,11 +553,13 @@ void testShutdown() {
 
 int main() {
     testHappyPath();
+    testFailoverSelection();
+    testRelaySelection();
     testNoServer();
     testPreflight();
     testElevation();
     testReconnect();
-    testGiveUp();
+    testLongOutage();
     testNoRetryBeforeRunning();
     testGuard();
     testDisconnect();

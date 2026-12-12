@@ -19,6 +19,7 @@ namespace {
 
 // панели с таким агентом отдают список ссылок, а не свою html-страничку
 const wchar_t* kUserAgent = L"v2rayNG/1.10.5";
+const wchar_t* kDesktopAgent = L"v2rayN/7.30.0";
 constexpr size_t kMaxBody = 8 * 1024 * 1024;
 constexpr size_t kMaxUrl = 64 * 1024;
 using Clock = std::chrono::steady_clock;
@@ -221,6 +222,19 @@ std::wstring deviceId() {
     return text::wide("vinyl-" + text::sha1Short(seed));
 }
 
+// Панели показывают версию системы в списке устройств. Windows 11 отличается от 10
+// только номером сборки, а GetVersionEx без манифеста врёт, поэтому спрашиваем ntdll.
+std::wstring windowsMajor() {
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto rtlGetVersion = ntdll ? reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+    OSVERSIONINFOW info = {};
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (!rtlGetVersion || rtlGetVersion(&info) != 0) return L"10";
+    if (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000) return L"11";
+    return std::to_wstring(info.dwMajorVersion);
+}
+
 std::wstring subscriptionHeaders() {
     static const std::wstring headers = [] {
         wchar_t model[MAX_COMPUTERNAME_LENGTH + 1] = {};
@@ -228,7 +242,7 @@ std::wstring subscriptionHeaders() {
         if (!GetComputerNameW(model, &size)) wcscpy_s(model, L"PC");
         std::wstring out = L"x-hwid: " + deviceId() + L"\r\n";
         out += L"x-device-os: Windows\r\n";
-        out += L"x-ver-os: 11\r\n";
+        out += L"x-ver-os: " + windowsMajor() + L"\r\n";
         out += L"x-device-model: ";
         out += model;
         out += L"\r\n";
@@ -250,8 +264,43 @@ std::string headerValue(HINTERNET request, const wchar_t* name) {
     return text::narrow(buffer);
 }
 
+// Все заголовки ответа, имена в нижнем регистре. Панели провайдеров передают через них
+// десятки параметров подписки, перечислять каждый поимённо — значит терять новые.
+// Повторённый заголовок берём первым, как и WinHTTP при запросе по имени.
+void readHeaders(HINTERNET request, std::map<std::string, std::string>& out) {
+    DWORD size = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                        WINHTTP_NO_OUTPUT_BUFFER, &size, WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0 || size > 256 * 1024) return;
+    std::wstring buffer(size / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                             buffer.data(), &size, WINHTTP_NO_HEADER_INDEX)) return;
+    const std::string raw = text::narrow(buffer);
+    bool statusLine = true;
+    for (const std::string& line : text::split(raw, '\n')) {
+        if (statusLine) {
+            statusLine = false;
+            continue;
+        }
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0) continue;
+        const std::string name = text::lower(text::trim(line.substr(0, colon)));
+        if (name.empty() || out.count(name)) continue;
+        out[name] = text::trim(line.substr(colon + 1));
+    }
+}
+
+// Куда складывать тело ответа: в память (обычный get) или сразу в файл (download).
+struct Sink {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    unsigned long long limit = 0;
+    unsigned long long written = 0;
+    const std::function<void(unsigned long long, unsigned long long)>* progress = nullptr;
+};
+
 Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
-                 Clock::time_point deadline, RequestProfile profile) {
+                 Clock::time_point deadline, RequestProfile profile, const std::string& bearer,
+                 Sink* sink = nullptr, const wchar_t* method = L"GET", const std::string* payload = nullptr) {
     Response out;
     if (interrupted(cancel, deadline, out.error)) return out;
     ParsedUrl parsed;
@@ -271,7 +320,7 @@ Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
     }
     static const wchar_t* kAccept[] = { L"*/*", nullptr };
     DWORD flags = parsed.secure ? WINHTTP_FLAG_SECURE : 0;
-    Handle request(WinHttpOpenRequest(connection.value, L"GET", parsed.target.c_str(), nullptr,
+    Handle request(WinHttpOpenRequest(connection.value, method, parsed.target.c_str(), nullptr,
                                       WINHTTP_NO_REFERER, kAccept, flags));
     if (!request.value) {
         out.error = "Не получилось отправить запрос";
@@ -302,9 +351,27 @@ Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
             WinHttpSetOption(request.value, WINHTTP_OPTION_PROXY, &info, sizeof(info));
         }
     }
-    if (profile == RequestProfile::Subscription) {
-        const std::wstring& extra = subscriptionHeaders();
+    if (profile == RequestProfile::Subscription || profile == RequestProfile::SubscriptionDesktop ||
+        profile == RequestProfile::SubscriptionLegacy) {
+        std::wstring extra = subscriptionHeaders();
+        if (profile == RequestProfile::Subscription) {
+            extra += L"User-Agent: Vinyl/" VINYL_HTTP_VERSION L"\r\n";
+        } else if (profile == RequestProfile::SubscriptionDesktop) {
+            extra += std::wstring(L"User-Agent: ") + kDesktopAgent + L"\r\n";
+        }
         WinHttpAddRequestHeaders(request.value, extra.c_str(), static_cast<DWORD>(extra.size()),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+    if (profile == RequestProfile::Doh) {
+        static const std::wstring kDohAccept = L"Accept: application/dns-json\r\n";
+        WinHttpAddRequestHeaders(request.value, kDohAccept.c_str(), static_cast<DWORD>(kDohAccept.size()),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+    if (local && !bearer.empty()) {
+        // Секрет api ядра: без него любая программа на компьютере читала бы, какие
+        // сайты открывает человек, и могла рвать его соединения.
+        const std::wstring header = L"Authorization: Bearer " + text::wide(bearer) + L"\r\n";
+        WinHttpAddRequestHeaders(request.value, header.c_str(), static_cast<DWORD>(header.size()),
                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
@@ -324,8 +391,11 @@ Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
 
     DWORD bytes = 0;
     if (interrupted(cancel, deadline, out.error)) return out;
-    if (!WinHttpSendRequest(request.value, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, context)) {
+    // Тело живёт у вызывающего до конца запроса: мы ждём ответ здесь же.
+    const DWORD bodySize = payload ? static_cast<DWORD>(payload->size()) : 0;
+    static const wchar_t kJson[] = L"Content-Type: application/json\r\n";
+    if (!WinHttpSendRequest(request.value, payload ? kJson : WINHTTP_NO_ADDITIONAL_HEADERS, payload ? static_cast<DWORD>(-1) : 0,
+                            payload ? const_cast<char*>(payload->data()) : WINHTTP_NO_REQUEST_DATA, bodySize, bodySize, context)) {
         out.error = requestError(GetLastError());
         return out;
     }
@@ -354,19 +424,22 @@ Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
         out.error = "Сервер ответил кодом " + std::to_string(status);
         return out;
     }
-    out.headers["subscription-userinfo"] = headerValue(request.value, L"subscription-userinfo");
-    out.headers["profile-title"] = headerValue(request.value, L"profile-title");
+    // То, что панели сообщают о себе: трафик, срок, поддержка, объявления, запасной адрес.
+    // Remnawave, Marzban и 3x-ui отдают их тем же набором имён, что и Happ читает.
+    readHeaders(request.value, out.headers);
 
     DWORD length = 0;
     size = sizeof(length);
     const bool hasLength = WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
                                                WINHTTP_HEADER_NAME_BY_INDEX, &length, &size, WINHTTP_NO_HEADER_INDEX) != FALSE;
-    if (hasLength && length > kMaxBody) {
+    const unsigned long long limit = sink ? sink->limit : kMaxBody;
+    if (hasLength && length > limit) {
         out.error = "Ответ сервера слишком большой";
         return out;
     }
     std::string body;
-    if (hasLength) body.reserve(length);
+    unsigned long long received = 0;
+    if (hasLength && !sink) body.reserve(length);
     for (;;) {
         if (interrupted(cancel, deadline, out.error)) return out;
         if (!WinHttpReadData(request.value, pending->buffer.data(), static_cast<DWORD>(pending->buffer.size()), nullptr)) {
@@ -375,13 +448,24 @@ Response getOnce(const std::string& url, const std::atomic<bool>* cancel,
         }
         if (!wait(*pending, cancel, deadline, out.error, bytes)) return out;
         if (bytes == 0) break;
-        if (bytes > kMaxBody - body.size()) {
+        if (bytes > limit - received) {
             out.error = "Ответ сервера слишком большой";
             return out;
         }
-        body.append(pending->buffer.data(), bytes);
+        received += bytes;
+        if (sink) {
+            DWORD written = 0;
+            if (!WriteFile(sink->file, pending->buffer.data(), bytes, &written, nullptr) || written != bytes) {
+                out.error = "Не удалось записать файл на диск";
+                return out;
+            }
+            sink->written = received;
+            if (sink->progress && *sink->progress) (*sink->progress)(received, hasLength ? length : 0);
+        } else {
+            body.append(pending->buffer.data(), bytes);
+        }
     }
-    if (hasLength && body.size() != length) {
+    if (hasLength && received != length) {
         out.error = "Ответ сервера загрузился не полностью";
         return out;
     }
@@ -431,11 +515,31 @@ Redirect resolveRedirect(const std::string& currentUrl, const std::string& locat
     return out;
 }
 
-Response get(const std::string& url, const std::atomic<bool>* cancel, int timeoutMs, RequestProfile profile) {
+std::string encodeQuery(const std::string& value) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size() * 3);
+    for (unsigned char c : value) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 15]);
+        }
+    }
+    return out;
+}
+
+Response get(const std::string& url, const std::atomic<bool>* cancel, int timeoutMs, RequestProfile profile,
+             const std::string& bearer) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
     std::string current = url;
     for (int followed = 0; ; ++followed) {
-        Response out = getOnce(current, cancel, deadline, profile);
+        // Секрет нужен только первому адресу: ядро не перенаправляет, а чужой Location
+        // не должен получить заголовок даже на loopback.
+        Response out = getOnce(current, cancel, deadline, profile, followed == 0 ? bearer : std::string());
         if (!isRedirect(out.status) || !out.error.empty()) return out;
         if (interrupted(cancel, deadline, out.error)) return out;
         if (followed >= kMaxRedirects) {
@@ -448,6 +552,60 @@ Response get(const std::string& url, const std::atomic<bool>* cancel, int timeou
         // General никогда не повышается обратно до Subscription, даже если
         // чужой сервер перенаправил запрос на исходную панель.
         profile = next.profile;
+    }
+}
+
+Response putJson(const std::string& url, const std::string& body, const std::atomic<bool>* cancel, int timeoutMs,
+                 const std::string& bearer) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
+    // Без перенаправлений: команда уходит ядру на loopback, и больше никуда.
+    Response out = getOnce(url, cancel, deadline, RequestProfile::General, bearer, nullptr, L"PUT", &body);
+    if (isRedirect(out.status)) {
+        out.ok = false;
+        out.error = "Неожиданное перенаправление";
+    }
+    return out;
+}
+
+Response download(const std::string& url, const std::wstring& path, const std::atomic<bool>* cancel,
+                  int timeoutMs, unsigned long long maxBytes,
+                  const std::function<void(unsigned long long, unsigned long long)>& progress) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
+    std::string current = url;
+    for (int followed = 0; ; ++followed) {
+        // Файл начинаем заново на каждом шаге: тело редиректа в него не попадает.
+        Sink sink;
+        sink.limit = maxBytes;
+        sink.progress = &progress;
+        sink.file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Response out;
+        if (sink.file == INVALID_HANDLE_VALUE) {
+            out.error = "Не удалось создать файл для загрузки";
+            return out;
+        }
+        out = getOnce(current, cancel, deadline, RequestProfile::General, std::string(), &sink);
+        const bool flushed = FlushFileBuffers(sink.file) != FALSE;
+        CloseHandle(sink.file);
+        if (out.ok && !flushed) {
+            out.ok = false;
+            out.error = "Не удалось записать файл на диск";
+        }
+        if (!isRedirect(out.status) || !out.error.empty()) {
+            if (!out.ok) DeleteFileW(path.c_str());
+            return out;
+        }
+        if (followed >= kMaxRedirects || interrupted(cancel, deadline, out.error)) {
+            if (out.error.empty()) out.error = "Слишком много перенаправлений";
+            DeleteFileW(path.c_str());
+            return out;
+        }
+        const Redirect next = resolveRedirect(current, out.headers["location"], RequestProfile::General);
+        if (!next.allowed) {
+            out.error = next.error;
+            DeleteFileW(path.c_str());
+            return out;
+        }
+        current = next.url;
     }
 }
 

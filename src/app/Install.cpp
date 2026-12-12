@@ -1,6 +1,8 @@
 #include "app/Install.h"
 
 #include <windows.h>
+#include <softpub.h>
+#include <wintrust.h>
 #include <shlobj.h>
 #include <objbase.h>
 #include <cstring>
@@ -14,6 +16,12 @@ namespace {
 
 // пишем в HKCU, так не нужны права админа и запись не остается для других пользователей
 const wchar_t* kUninstallKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Vinyl";
+// Ссылки vinyl://import/... с кнопок "Добавить в Vinyl" на страницах подписок.
+const wchar_t* kSchemeKey = L"Software\\Classes\\vinyl";
+
+std::wstring schemeCommand() {
+    return L"\"" + paths::exePath() + L"\" \"%1\"";
+}
 
 bool setString(HKEY key, const wchar_t* name, const std::wstring& value) {
     return RegSetValueExW(key, name, 0, REG_SZ,
@@ -98,7 +106,40 @@ bool isRegistered() {
     const bool same = matches(L"InstallLocation", paths::exeDir())
         && matches(L"DisplayVersion", std::wstring(kVersion, kVersion + std::strlen(kVersion)));
     RegCloseKey(key);
-    return same;
+    if (!same) return false;
+
+    // Папку могли перенести: ссылки vinyl:// должны открывать именно этот exe.
+    HKEY command = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, (std::wstring(kSchemeKey) + L"\\shell\\open\\command").c_str(), 0,
+                      KEY_READ, &command) != ERROR_SUCCESS) return false;
+    wchar_t value[MAX_PATH * 2] = {};
+    DWORD size = sizeof(value);
+    const bool scheme = RegGetValueW(command, nullptr, nullptr, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS &&
+                        schemeCommand() == value;
+    RegCloseKey(command);
+    return scheme;
+}
+
+bool registerScheme() {
+    HKEY root = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSchemeKey, 0, nullptr, 0, KEY_WRITE, nullptr, &root, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    setString(root, nullptr, L"URL:Vinyl");
+    setString(root, L"URL Protocol", L"");
+    HKEY icon = nullptr;
+    if (RegCreateKeyExW(root, L"DefaultIcon", 0, nullptr, 0, KEY_WRITE, nullptr, &icon, nullptr) == ERROR_SUCCESS) {
+        setString(icon, nullptr, L"\"" + paths::exePath() + L"\",0");
+        RegCloseKey(icon);
+    }
+    HKEY command = nullptr;
+    bool ok = false;
+    if (RegCreateKeyExW(root, L"shell\\open\\command", 0, nullptr, 0, KEY_WRITE, nullptr, &command, nullptr) == ERROR_SUCCESS) {
+        ok = setString(command, nullptr, schemeCommand());
+        RegCloseKey(command);
+    }
+    RegCloseKey(root);
+    return ok;
 }
 
 bool registerApp() {
@@ -124,6 +165,7 @@ bool registerApp() {
 
     std::wstring link = shortcutPath();
     if (!link.empty()) makeShortcut(link, exe, dir);
+    if (!registerScheme()) applog::line("ссылки vinyl:// не прописались");
     return true;
 }
 
@@ -133,6 +175,7 @@ bool unregisterApp() {
     // задача автозапуска живет отдельно от нашей ветки реестра, иначе осталась бы
     // висеть в планировщике и пыталась запускать удаленную программу
     autostart::set(false);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kSchemeKey);
     return RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey) == ERROR_SUCCESS;
 }
 
@@ -140,6 +183,25 @@ void ensureRegistered() {
     if (isRegistered()) return;
     if (registerApp()) applog::line("программа прописана в системе");
     else applog::line("не получилось прописаться в системе, работаем как есть");
+}
+
+long signatureStatus(const std::wstring& path) {
+    WINTRUST_FILE_INFO file = {};
+    file.cbStruct = sizeof(file);
+    file.pcwszFilePath = path.c_str();
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA data = {};
+    data.cbStruct = sizeof(data);
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.pFile = &file;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    const LONG status = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
+    return status;
 }
 
 } // namespace install

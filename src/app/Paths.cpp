@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <shlwapi.h>
 
+#include "core/Text.h"
+
 namespace paths {
 
 std::wstring exePath() {
@@ -31,6 +33,14 @@ std::wstring coreDir()     { return join(exeDir(), L"core"); }
 std::wstring geoDir()      { return join(exeDir(), L"geo"); }
 // ядро запускаем из его же папки, иначе оно не найдет рядом wintun.dll
 std::wstring coreExe()     { return join(coreDir(), L"sing-box.exe"); }
+std::wstring xrayExe()     { return join(coreDir(), L"xray.exe"); }
+std::wstring xrayConfigFile() { return join(dataDir(), L"xray.json"); }
+std::wstring xrayLogFile() { return join(dataDir(), L"xray.log"); }
+std::wstring routingDir()  { return join(dataDir(), L"routing"); }
+// Имя профиля пишет провайдер: в путь идёт только его хеш.
+std::wstring routingProfileDir(const std::string& name) {
+    return routingDir() + L"\\" + text::wide(text::sha1Short("profile|" + name));
+}
 
 void ensureDataDir() {
     CreateDirectoryW(dataDir().c_str(), nullptr);

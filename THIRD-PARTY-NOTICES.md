@@ -14,6 +14,16 @@ Vinyl распространяется вместе с чужим софтом. 
 - Исходный код: https://github.com/SagerNet/sing-box
 - В сборке: `core\sing-box.exe`, текст лицензии — `licenses\sing-box-LICENSE.txt`
 
+## Xray-core
+
+Второе ядро, только для серверов, которых sing-box не умеет: XHTTP, mKCP, VLESS Encryption.
+Запускается отдельным процессом рядом с sing-box, наружу ходит через него же.
+
+- Автор: Project X (XTLS) и участники проекта
+- Лицензия: Mozilla Public License 2.0
+- Исходный код: https://github.com/XTLS/Xray-core
+- В сборке: `core\xray.exe` (v26.10.21, без изменений), текст лицензии — `licenses\xray-LICENSE.txt`
+
 ## Wintun
 
 Драйвер сетевого адаптера, через него работает туннельный режим. Используется ядром

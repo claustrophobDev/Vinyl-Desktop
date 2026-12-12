@@ -11,6 +11,7 @@ param(
     [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64',
     [switch]$NoBuild,   # не пересобирать, взять что уже лежит
     [switch]$NoZip,
+    [string]$DeckDriver = "",
     [switch]$NoSign,    # собрать без подписи
     # Для выпуска: без подписи не собираем вовсе. Дома сборка без сертификата — это
     # нормально, а выложенный неподписанный архив после подписанных сбивает с толку.
@@ -97,9 +98,19 @@ $uninstall = Join-Path $Build "uninstall.exe"
 $coreDirectory = Join-Path $Deps "sing-box-1.14.0-windows-$coreArchitecture"
 $singbox = Join-Path $coreDirectory 'sing-box.exe'
 $wintun = Join-Path $Deps "wintun\bin\$coreArchitecture\wintun.dll"
+# Xray рядом с sing-box: для серверов REALITY, XHTTP, mKCP и VLESS Encryption.
+$xrayDirectory = Join-Path $Deps "xray-26.10.21-windows-$coreArchitecture"
+$xray = Join-Path $xrayDirectory 'xray.exe'
 # Даже с -NoBuild нельзя выдать x64-бинарник за ARM64 или положить к нему чужой драйвер.
-foreach ($file in @($exe, $uninstall, $singbox, $wintun)) {
+foreach ($file in @($exe, $uninstall, $singbox, $wintun, $xray)) {
     Assert-BinaryArchitecture $file
+}
+
+$deck = $null
+if ($DeckDriver) {
+    $deck = Get-Item -LiteralPath $DeckDriver
+    Assert-BinaryArchitecture $deck.FullName
+    & (Join-Path $PSScriptRoot 'install-deck.ps1') -DriverPath $deck.FullName -CheckOnly
 }
 
 # --- раскладываем папку ---
@@ -118,8 +129,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $out "data") | Out-Null
 Copy-Item $exe $out
 Copy-Item $uninstall $out
 
-foreach ($file in @($singbox, $wintun)) {
+foreach ($file in @($singbox, $wintun, $xray)) {
     Copy-Item $file (Join-Path $out "core")
+}
+if ($deck) {
+    Copy-Item -LiteralPath $deck.FullName -Destination (Join-Path $out "core\VinylDeck.sys")
 }
 
 # --- наборы правил ---
@@ -160,8 +174,8 @@ if ($geoReady -ne $geoFiles.Count) {
 }
 
 # --- лицензии ---
-# Своя лицензия и тексты чужих. sing-box под GPL-3.0, wintun под своей лицензией:
-# их тексты обязаны ехать вместе с бинарниками.
+# Своя лицензия и тексты чужих. sing-box под GPL-3.0, Xray под MPL-2.0, wintun под
+# своей лицензией: их тексты обязаны ехать вместе с бинарниками.
 $licOut = Join-Path $out "licenses"
 New-Item -ItemType Directory -Force -Path $licOut | Out-Null
 Copy-Item "LICENSE" (Join-Path $out "LICENSE.txt") -Force
@@ -169,6 +183,7 @@ Copy-Item "THIRD-PARTY-NOTICES.md" $out -Force
 
 $licSources = @(
     @{ name = "sing-box-LICENSE.txt";       path = Join-Path $coreDirectory "LICENSE" },
+    @{ name = "xray-LICENSE.txt";           path = Join-Path $xrayDirectory "LICENSE" },
     @{ name = "wintun-LICENSE.txt";         path = Join-Path $Deps "wintun\LICENSE.txt" },
     @{ name = "nlohmann-json-LICENSE.txt";  path = Join-Path $Deps "licenses\nlohmann-json-LICENSE.txt" }
 )
@@ -191,11 +206,18 @@ Vinyl $version
    в настройках переключитесь на режим "Системный прокси".
 3. Скопируйте ссылку на подписку или ключ (vless://, trojan://, ss:// и другие)
    и нажмите "Вставить из буфера" на вкладке "Серверы".
-4. Нажмите на пластинку на главной, чтобы подключиться.
+4. Нажмите «Подключить» на главном экране.
+5. Когда выйдет новая версия, Vinyl скажет об этом сам. Кнопка «Обновить» в настройках
+   скачает и поставит её, серверы и настройки останутся на месте.
+6. Если связь пропадает, во вкладке «Диагностика» запустите минутный замер.
+7. «Мини-режим» или Ctrl+M открывает мини-плеер. «Запуск с VPN» открывает выбранную
+   программу после проверки связи. Действуют текущие правила маршрутов.
+8. Ctrl+K открывает поиск по Vinyl. Тему можно выбрать в настройках оформления.
+   Сети Wi-Fi и режим стрима находятся во вкладке «Инструменты».
 
 Всё лежит в этой же папке:
   data\        настройки, список серверов и логи
-  core\        ядро sing-box и драйвер сетевого адаптера
+  core\        ядро sing-box, драйвер сетевого адаптера и Xray для REALITY, XHTTP и mKCP
   geo\         списки российских сайтов и подсетей
   licenses\    лицензии компонентов других авторов
   uninstall.exe убирает Vinyl из списка программ и меню пуск
@@ -208,9 +230,15 @@ Developer claustrophobDev
 # UTF8 тут пишет метку в начале файла, иначе блокнот покажет кракозябры вместо русского
 Set-Content -Path (Join-Path $out "Как пользоваться.txt") -Value $readme -Encoding UTF8
 
+$whatsNew = Join-Path $root "docs\whats-new-$version.txt"
+if (Test-Path -LiteralPath $whatsNew -PathType Leaf) {
+    $notes = [IO.File]::ReadAllText($whatsNew, [Text.Encoding]::UTF8)
+    Set-Content -LiteralPath (Join-Path $out "Что нового.txt") -Value $notes -Encoding UTF8
+}
+
 # --- подпись ---
-# Подписываем только своё: vinyl.exe и uninstall.exe. Ядро sing-box чужое, ставить на
-# него свою подпись — выдавать чужую работу за свою.
+# Подписываем только своё: vinyl.exe и uninstall.exe. Ядра sing-box и Xray чужие, ставить
+# на них свою подпись — выдавать чужую работу за свою.
 #
 # Обязателен /tr: без метки времени подпись умирает вместе с сертификатом, и старые
 # сборки в один день становятся "испорченными". С меткой она живёт дальше.

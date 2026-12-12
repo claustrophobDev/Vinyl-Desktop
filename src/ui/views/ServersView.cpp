@@ -1,6 +1,10 @@
 #include "ui/views/ServersView.h"
 
+#include "ui/DesktopShell.h"
+
+#include "core/Clock.h"
 #include "core/Text.h"
+#include "net/Ping.h"
 #include "ui/Format.h"
 #include "ui/Theme.h"
 
@@ -8,6 +12,57 @@
 #include <climits>
 
 using w::alpha;
+
+namespace {
+
+void drawSelection(ViewContext& c, D2D1_RECT_F area) {
+    Painter& p = c.p;
+    const bool automatic = c.state.selectedId == kAutoServerId;
+    const auto selected = std::find_if(c.state.servers.begin(), c.state.servers.end(),
+        [&](const Server& server) { return server.id == c.state.selectedId; });
+    const Server* server = automatic ? c.server : selected != c.state.servers.end() ? &*selected : nullptr;
+    const auto row = [&](float y, float height) {
+        return D2D1::RectF(area.left, area.top + p.dp(y), area.right, area.top + p.dp(y + height));
+    };
+    w::sectionLabel(c.ui, row(0.f, 22.f), L"Выбранный сервер");
+    if (!server) {
+        p.text(automatic ? L"Автовыбор" : L"Сервер не выбран", Font::TitleLarge, row(32.f, 28.f), theme::text);
+        return;
+    }
+
+    w::flagAvatar(c.ui, D2D1::Point2F(area.left + p.dp(16.f), area.top + p.dp(49.f)), p.dp(16.f), server->flag, false);
+    auto name = row(30.f, 38.f);
+    name.left += p.dp(44.f);
+    p.text(!c.activeServer.empty() && automatic ? c.activeServer : text::wide(server->name),
+           Font::TitleLarge, name, theme::text, Align::Left, VAlign::Middle);
+    std::wstring protocol = text::wide(protocolLabel(server->protocol));
+    if (!server->xray.empty()) protocol += L" · " + text::wide(server->xray);
+    p.text(protocol, Font::BodyMedium, row(75.f, 24.f), theme::textSecond, Align::Left, VAlign::Middle);
+
+    const auto ping = c.pings.find(server->id);
+    const int delay = c.vpn == VpnState::Running && c.server && c.server->id == server->id && c.latency > 0
+        ? c.latency : ping == c.pings.end() ? 0 : ping->second;
+    const auto bounds = row(108.f, 43.f);
+    w::divider(c.ui, bounds);
+    p.text(L"Задержка", Font::BodyMedium, bounds, theme::textSecond, Align::Left, VAlign::Middle);
+    p.text(delay > 0 ? std::to_wstring(delay) + L" мс" : L"—", Font::LabelLarge,
+           bounds, theme::text, Align::Right, VAlign::Middle);
+    const auto provider = std::find_if(c.state.subscriptions.begin(), c.state.subscriptions.end(),
+        [&](const Subscription& item) { return item.id == server->subscriptionId; });
+    w::divider(c.ui, row(151.f, 0.f));
+    if (!server->unsupported.empty()) {
+        p.paragraph(text::wide(server->unsupported), Font::BodyMedium, row(164.f, 62.f), theme::warning);
+    } else {
+        const auto source = provider != c.state.subscriptions.end() ? text::wide(provider->name) : L"Добавлен вручную";
+        p.text(source, Font::BodyMedium, row(160.f, 22.f), theme::textMuted);
+    }
+    if (!automatic && selected != c.state.servers.end()) {
+        const int index = static_cast<int>(selected - c.state.servers.begin());
+        w::secondaryButton(c.ui, row(225.f, 36.f), L"Действия", glyph::more, ActServerMenu + index);
+    }
+}
+
+} // namespace
 
 void ServersView::prepare(const ViewContext& c) {
     if (!dirty_ && search_ == c.serverSearch && sort_ == c.state.settings.sort) return;
@@ -23,7 +78,9 @@ void ServersView::prepare(const ViewContext& c) {
     for (size_t i = 0; i < c.state.servers.size(); ++i) {
         const auto& server = c.state.servers[i];
         if (!query.empty()) {
-            std::wstring label = text::wide(server.name + " " + server.host + " " + protocolLabel(server.protocol));
+            // транспорт тоже ищется: "xhttp" в поиске находит все такие серверы
+            std::wstring label = text::wide(server.name + " " + server.host + " " + protocolLabel(server.protocol) +
+                                            " " + server.xray);
             CharLowerBuffW(label.data(), static_cast<DWORD>(label.size()));
             if (label.find(query) == std::wstring::npos) continue;
         }
@@ -33,7 +90,8 @@ void ServersView::prepare(const ViewContext& c) {
         ++found_;
     }
 
-    // Кэшируем порядок строк между кадрами.
+    // Порядок считаем здесь же, один раз на изменение списка: в подписке бывают тысячи
+    // серверов, и сортировать их каждый кадр было бы расточительно.
     for (auto& group : groups_) {
         sortServers(c.state.servers, group.second, sort_, c.pings, c.state.favorites);
     }
@@ -86,10 +144,15 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
                  ActServerSearch, editingSearch ? &c.editState : nullptr);
     }
 
-    const float sortTop = area.top + p.dp(120.f);
-    const float sortRight = area.left + std::min(p.dp(520.f), (area.right - area.left) * .62f);
+    // Панели присылают серверы в своем порядке, и людям, которые к нему привыкли,
+    // ломать его нельзя. Поэтому "как в подписке" остается первым и стоит по умолчанию.
+    const float sortTop = area.top + p.dp(115.f);
+    const float sortRight = area.left + std::min(p.dp(520.f), (area.right - area.left) * .70f);
+    // В узком окне длинные подписи резались многоточием: берём короткие.
+    const bool roomy = (sortRight - area.left) / 4.f >= p.measure(L"Как в подписке", Font::LabelLarge, 1000.f).width + p.dp(18.f);
     w::segmented(c.ui, D2D1::RectF(area.left, sortTop, sortRight, sortTop + p.dp(38.f)),
-                 { L"Как в подписке", L"По пингу", L"По имени", L"По стране" },
+                 roomy ? std::vector<std::wstring>{ L"Как в подписке", L"По пингу", L"По имени", L"По стране" }
+                       : std::vector<std::wstring>{ L"Подписка", L"Пинг", L"Имя", L"Страна" },
                  static_cast<int>(state.settings.sort), ActSortBase);
     if (!state.favorites.empty()) {
         p.text(L"Избранные всегда сверху", Font::BodyMedium,
@@ -97,12 +160,26 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
                theme::textMuted, Align::Left, VAlign::Middle);
     }
 
-    D2D1_RECT_F list = D2D1::RectF(area.left, area.top + p.dp(170.f), area.right, area.bottom);
+    const float tableTop = area.top + p.dp(156.f);
+    D2D1_RECT_F list = D2D1::RectF(area.left, area.top + desktop::headerInset(p, Tab::Servers), area.right, area.bottom);
+    if (area.right - area.left >= p.dp(780.f) && area.bottom - list.top >= p.dp(270.f)) {
+        const float rail = p.dp(222.f);
+        const float gap = p.dp(18.f);
+        list.right = area.right - rail - gap * 2.f;
+        const float divider = list.right + gap;
+        p.line(D2D1::Point2F(divider, tableTop), D2D1::Point2F(divider, list.bottom), theme::strokeStrong());
+        drawSelection(c, D2D1::RectF(divider + gap, tableTop, area.right, list.bottom));
+    }
+    const auto columns = D2D1::RectF(list.left, tableTop, list.right - p.dp(10.f), list.top - p.dp(4.f));
+    p.round(columns, p.dp(7.f), theme::surfaceTop);
+    w::sectionLabel(c.ui, D2D1::RectF(columns.left + p.dp(15.f), columns.top, columns.right, columns.bottom), L"Сервер / протокол");
+    p.text(L"Задержка", Font::LabelSmall, D2D1::RectF(columns.left, columns.top, columns.right - p.dp(18.f), columns.bottom),
+           theme::textMuted, Align::Right, VAlign::Middle);
     p.pushClip(list);
     p.offset(0, -c.scroll);
     c.ui.offsetY = -c.scroll;
     float y = list.top;
-    const float rowHeight = p.dp(72.f);
+    const float rowHeight = p.dp(60.f);
     if (c.serverSearch.empty()) {
         D2D1_RECT_F row = D2D1::RectF(list.left, y, list.right - p.dp(10.f), y + rowHeight);
         const bool selected = state.selectedId == kAutoServerId;
@@ -123,34 +200,105 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
                 p.circleGradient(at, p.dp(11.f), theme::primary, theme::accentDeep);
                 p.text(glyph::check, Font::Icon,
                        D2D1::RectF(at.x - p.dp(11.f), at.y - p.dp(11.f), at.x + p.dp(11.f), at.y + p.dp(11.f)),
-                       D2D1::ColorF(0xFFFFFF), Align::Center, VAlign::Middle);
+                       theme::onPrimary, Align::Center, VAlign::Middle);
             }
         }
         y = row.bottom + p.dp(8.f);
     }
 
     auto drawRows = [&](const std::vector<size_t>& indexes) {
-        const float step = rowHeight + p.dp(6.f);
+        if (indexes.empty()) return;
+        // Одна карточка на группу, строки разделены линиями: так список читается спокойнее,
+        // чем стопка отдельных коробок с рамками.
+        const float step = p.dp(56.f);
+        const float pad = p.dp(6.f);
+        const auto group = D2D1::RectF(list.left, y, list.right - p.dp(10.f),
+                                       y + pad * 2.f + step * static_cast<float>(indexes.size()));
+        w::card(c.ui, group);
+        const float top = y + pad;
         // Начинаем сразу с видимой строки, в том числе в подписках на тысячи серверов.
-        const size_t first = static_cast<size_t>(std::max(0.f, (list.top + c.scroll - y) / step));
+        const size_t first = static_cast<size_t>(std::max(0.f, (list.top + c.scroll - top) / step));
         for (size_t rowIndex = first; rowIndex < indexes.size(); ++rowIndex) {
             const size_t i = indexes[rowIndex];
-            const float rowTop = y + static_cast<float>(rowIndex) * step;
+            const float rowTop = top + static_cast<float>(rowIndex) * step;
             if (rowTop - c.scroll > list.bottom) break;
-            D2D1_RECT_F row = D2D1::RectF(list.left, rowTop, list.right - p.dp(10.f), rowTop + rowHeight);
+            const D2D1_RECT_F row = D2D1::RectF(group.left, rowTop, group.right, rowTop + step);
             auto ping = c.pings.find(state.servers[i].id);
             drawRow(c, row, state.servers[i], static_cast<int>(i), state.servers[i].id == state.selectedId,
                     ping == c.pings.end() ? 0 : ping->second);
+            if (rowIndex + 1 < indexes.size()) {
+                w::divider(c.ui, D2D1::RectF(row.left + p.dp(68.f), row.bottom, row.right - p.dp(18.f), row.bottom));
+            }
         }
-        y += static_cast<float>(indexes.size()) * step;
+        y = group.bottom + p.dp(10.f);
     };
+    const long long nowMs = clk::nowMs();
     for (size_t s = 0; s < state.subscriptions.size(); ++s) {
         const auto& sub = state.subscriptions[s];
         const auto& indexes = groups_.at(sub.id);
         if (!c.serverSearch.empty() && indexes.empty()) continue;
         std::wstring info = std::to_wstring(indexes.size()) + L" " + fmt::serversWord(indexes.size()) + L" · ";
         info += c.refreshing.count(sub.id) ? L"обновляется" : fmt::ago(sub.updatedAt);
-        y = drawGroupHeader(c, list, y, text::wide(sub.name), info, static_cast<int>(s));
+        // Срок подписки виден заранее: кончившаяся подписка — частая причина "не работает".
+        D2D1_COLOR_F infoColor = theme::textMuted;
+        const long long left = sub.expireAt > 0 ? sub.expireAt - nowMs : 0;
+        if (sub.expireAt > 0 && left <= 0) infoColor = theme::danger;
+        else if (sub.expireAt > 0 && left < 3ll * 24 * 60 * 60 * 1000) infoColor = theme::warning;
+        if (sub.expireAt > 0 && sub.totalBytes <= 0) {
+            info += left <= 0 ? L" · закончилась " + fmt::date(sub.expireAt) : L" · до " + fmt::date(sub.expireAt);
+        }
+        y = drawGroupHeader(c, list, y, text::wide(sub.name), info, static_cast<int>(s), &sub,
+                            sub.totalBytes > 0 ? theme::textMuted : infoColor);
+        // Плашка под заголовком подписки: значок слева, текст до двух строк, справа
+        // по желанию кнопка (продлить, открыть страницу провайдера).
+        auto notice = [&](const std::wstring& message, const wchar_t* icon, const D2D1_COLOR_F& tint,
+                          const std::wstring& button = {}, int buttonId = 0) {
+            const auto box = D2D1::RectF(list.left + p.dp(46.f), y, list.right - p.dp(10.f), y);
+            const float buttonWidth = button.empty() ? 0.f : w::buttonWidth(p, button, nullptr, p.dp(30.f));
+            const float textLeft = box.left + p.dp(36.f);
+            const float textRight = box.right - p.dp(14.f) - (button.empty() ? 0.f : buttonWidth + p.dp(10.f));
+            const float textHeight = std::min(p.paragraphHeight(message, Font::BodyMedium, textRight - textLeft), p.dp(38.f));
+            const float height = std::max(textHeight, button.empty() ? 0.f : p.dp(30.f));
+            const auto r = D2D1::RectF(box.left, y, box.right, y + height + p.dp(16.f));
+            p.round(r, p.dp(10.f), alpha(tint, 0.08f));
+            p.roundBorder(r, p.dp(10.f), alpha(tint, 0.20f));
+            p.text(icon, Font::Icon, D2D1::RectF(r.left + p.dp(10.f), r.top + p.dp(8.f), r.left + p.dp(28.f), r.top + p.dp(26.f)),
+                   tint, Align::Center, VAlign::Middle);
+            p.pushClip(D2D1::RectF(textLeft, r.top, textRight, r.bottom - p.dp(4.f)));
+            p.paragraph(message, Font::BodyMedium, D2D1::RectF(textLeft, r.top + p.dp(8.f), textRight, r.top + p.dp(48.f)),
+                        theme::textSecond);
+            p.popClip();
+            if (!button.empty()) {
+                const float cy = (r.top + r.bottom) / 2.f;
+                w::secondaryButton(c.ui, D2D1::RectF(r.right - p.dp(10.f) - buttonWidth, cy - p.dp(15.f),
+                                                     r.right - p.dp(10.f), cy + p.dp(15.f)),
+                                   button, nullptr, buttonId);
+            }
+            y = r.bottom + p.dp(10.f);
+        };
+        if (c.refreshErrors && !c.refreshing.count(sub.id)) {
+            // Фоновое обновление молчит, поэтому причина висит здесь, пока не пройдёт удачное.
+            auto failed = c.refreshErrors->find(sub.id);
+            if (failed != c.refreshErrors->end()) {
+                notice(L"Не обновилась: " + text::wide(failed->second), glyph::warning, theme::danger);
+            }
+        }
+        // Срок вышел или вот-вот выйдет: говорим словами и даём кнопку, если провайдер
+        // назвал, где продлевать. Цвет в строке под названием легко не заметить.
+        if (sub.expireAt > 0 && left < 3ll * 24 * 60 * 60 * 1000) {
+            const std::wstring renew = !sub.renewUrl.empty() || !sub.webPageUrl.empty() ? L"Продлить" : L"";
+            notice(left <= 0 ? L"Подписка закончилась " + fmt::date(sub.expireAt) + L". Серверы могут не отвечать"
+                             : L"Подписка заканчивается " + fmt::date(sub.expireAt),
+                   glyph::warning, left <= 0 ? theme::danger : theme::warning, renew, ActSubRenew + static_cast<int>(s));
+        }
+        // Инфоблок провайдера: его цвет и его кнопка.
+        if (!sub.infoText.empty()) {
+            const D2D1_COLOR_F tint = sub.infoColor == "red" ? theme::danger : sub.infoColor == "green" ? theme::success : theme::direct;
+            notice(text::wide(sub.infoText), glyph::info, tint,
+                   sub.infoButtonLink.empty() ? std::wstring() : text::wide(sub.infoButtonText), ActSubInfoButton + static_cast<int>(s));
+        }
+        // Объявление панели: техработы, новые серверы, продление.
+        if (!sub.announce.empty()) notice(text::wide(sub.announce), glyph::info, theme::accentBright);
         if (sub.totalBytes > 0) {
             const double used = static_cast<double>(sub.uploadBytes) + static_cast<double>(sub.downloadBytes);
             const float part = static_cast<float>(std::clamp(used / static_cast<double>(sub.totalBytes), 0.0, 1.0));
@@ -158,10 +306,12 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
             const bool low = part > 0.9f;
 
             std::wstring infoLine = fmt::bytes(usedBytes) + L" из " + fmt::bytes(sub.totalBytes);
-            if (sub.expireAt > 0) infoLine += L" · до " + fmt::date(sub.expireAt);
+            if (sub.expireAt > 0) {
+                infoLine += left <= 0 ? L" · закончилась " + fmt::date(sub.expireAt) : L" · до " + fmt::date(sub.expireAt);
+            }
             p.text(infoLine, Font::BodyMedium,
                    D2D1::RectF(list.left + p.dp(46.f), y - p.dp(4.f), list.right - p.dp(70.f), y + p.dp(14.f)),
-                   theme::textSecond, Align::Left, VAlign::Middle);
+                   infoColor.r == theme::textMuted.r ? theme::textSecond : infoColor, Align::Left, VAlign::Middle);
             p.text(std::to_wstring((int)(part * 100.f + 0.5f)) + L"%", Font::LabelMedium,
                    D2D1::RectF(list.right - p.dp(70.f), y - p.dp(4.f), list.right - p.dp(16.f), y + p.dp(14.f)),
                    low ? theme::danger : theme::textMuted, Align::Right, VAlign::Middle);
@@ -203,7 +353,8 @@ float ServersView::draw(ViewContext& c, D2D1_RECT_F area) {
     return contentHeight;
 }
 float ServersView::drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, const std::wstring& title,
-                                   const std::wstring& info, int subIndex) {
+                                   const std::wstring& info, int subIndex, const Subscription* sub,
+                                   D2D1_COLOR_F infoColor) {
     Painter& p = c.p;
     D2D1_RECT_F header = D2D1::RectF(area.left + p.dp(4.f), y, area.right - p.dp(10.f), y + p.dp(58.f));
     const float cy = (header.top + header.bottom) / 2.f;
@@ -213,44 +364,106 @@ float ServersView::drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, co
     p.roundGradient(mark, p.dp(10.f), alpha(theme::accent, 0.26f), alpha(theme::accentDeep, 0.10f), Grad::Vertical);
     p.roundBorder(mark, p.dp(10.f), alpha(theme::accent, 0.26f));
     if (subIndex >= 0) {
-        p.text(title.substr(0, 1), Font::TitleMedium, mark, theme::accentBright, Align::Center, VAlign::Middle);
+        p.text(fmt::initial(title), Font::TitleMedium, mark, theme::accentBright, Align::Center, VAlign::Middle);
     } else {
         p.text(glyph::add, Font::Icon, mark, theme::accentBright, Align::Center, VAlign::Middle);
     }
 
+    // кнопки справа налево: меню, обновление и, если панель её дала, поддержка
+    float buttonsLeft = header.right;
+    if (sub != nullptr && subIndex >= 0) {
+        float x = header.right - p.dp(18.f);
+        w::circleButton(c.ui, D2D1::Point2F(x, cy), p.dp(17.f), glyph::more, ActSubMenu + subIndex,
+                        theme::textSecond, theme::surface);
+        x -= p.dp(40.f);
+        w::circleButton(c.ui, D2D1::Point2F(x, cy), p.dp(17.f), glyph::refresh, ActSubRefresh + subIndex,
+                        c.refreshing.count(sub->id) ? theme::accentBright : theme::textSecond, theme::surface);
+        buttonsLeft = x - p.dp(22.f);
+        if (!sub->supportUrl.empty()) {
+            const float width = w::buttonWidth(p, L"Поддержка", glyph::help, p.dp(34.f));
+            const auto r = D2D1::RectF(buttonsLeft - width, cy - p.dp(17.f), buttonsLeft, cy + p.dp(17.f));
+            w::secondaryButton(c.ui, r, L"Поддержка", glyph::help, ActSubSupport + subIndex);
+            buttonsLeft = r.left - p.dp(8.f);
+        }
+    }
+
     const float left = header.left + p.dp(42.f);
+    const int renameId = ActSubRename + subIndex;
+    if (subIndex >= 0 && c.editAction == renameId) {
+        // Новое название набирается прямо на месте заголовка. Enter — сохранить, Esc — отмена.
+        const auto field = D2D1::RectF(left, header.top + p.dp(6.f), buttonsLeft, header.top + p.dp(44.f));
+        if (c.editRect) *c.editRect = field;
+        w::field(c.ui, field, L"Название подписки", c.editValue, renameId, &c.editState);
+        return header.bottom;
+    }
     p.text(title, Font::TitleLarge,
-           D2D1::RectF(left, header.top + p.dp(12.f), header.right - p.dp(96.f), header.top + p.dp(34.f)),
+           D2D1::RectF(left, header.top + p.dp(12.f), buttonsLeft, header.top + p.dp(34.f)),
            theme::text, Align::Left, VAlign::Middle);
     p.text(info, Font::BodyMedium,
-           D2D1::RectF(left, header.top + p.dp(33.f), header.right - p.dp(96.f), header.bottom - p.dp(4.f)),
-           theme::textMuted, Align::Left, VAlign::Middle);
-
-    if (subIndex >= 0) {
-        w::circleButton(c.ui, D2D1::Point2F(header.right - p.dp(58.f), cy), p.dp(17.f),
-                        glyph::refresh, ActSubRefresh + subIndex, theme::textSecond, theme::surface);
-        w::circleButton(c.ui, D2D1::Point2F(header.right - p.dp(18.f), cy), p.dp(17.f),
-                        glyph::trash, ActSubDelete + subIndex, theme::textSecond, theme::surface);
-    }
+           D2D1::RectF(left, header.top + p.dp(33.f), buttonsLeft, header.bottom - p.dp(4.f)),
+           infoColor, Align::Left, VAlign::Middle);
     return header.bottom;
 }
+
+namespace {
+
+// Задержка столбиками сигнала и цифрой: качество видно раньше, чем прочитаешь число.
+// Возвращает ширину, которую заняло.
+float signal(Painter& p, D2D1_POINT_2F rightCenter, int ms) {
+    using w::alpha;
+    D2D1_COLOR_F color = theme::textMuted;
+    int bars = 0;
+    std::wstring label = L"—";
+    if (ms == ping::kUdp) label = L"UDP";
+    else if (ms < 0) { label = L"нет ответа"; color = theme::danger; }
+    else if (ms > 0) {
+        label = std::to_wstring(ms) + L" мс";
+        bars = ms < 250 ? 4 : ms < 500 ? 3 : ms < 1000 ? 2 : 1;
+        color = bars >= 3 ? theme::success : bars == 2 ? theme::warning : theme::danger;
+    }
+    const float textW = p.measure(label, Font::LabelMedium, 400.f).width;
+    const float barW = p.dp(3.f), barGap = p.dp(2.f), barsW = barW * 4 + barGap * 3;
+    const float right = rightCenter.x;
+    p.text(label, Font::LabelMedium, D2D1::RectF(right - textW - p.dp(1.f), rightCenter.y - p.dp(10.f), right, rightCenter.y + p.dp(10.f)),
+           color, Align::Right, VAlign::Middle);
+    const float barsLeft = right - textW - p.dp(8.f) - barsW;
+    const float base = rightCenter.y + p.dp(6.f);
+    for (int i = 0; i < 4; ++i) {
+        const float h = p.dp(4.f + 3.f * i);
+        const float x = barsLeft + i * (barW + barGap);
+        p.round(D2D1::RectF(x, base - h, x + barW, base), p.dp(1.f), i < bars ? color : alpha(theme::text, .12f));
+    }
+    return textW + p.dp(8.f) + barsW;
+}
+
+} // namespace
 
 void ServersView::drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, int index,
                           bool selected, int ping) {
     Painter& p = c.p;
     const bool broken = !server.unsupported.empty();
-    w::cardButton(c.ui, r, ActServerBase + index, selected);
+    const int id = ActServerBase + index;
+    const bool overRow = c.ui.isHot(id) || c.ui.isHot(ActServerDelete + index) || c.ui.isHot(ActServerFav + index);
+    const float hover = std::max(c.ui.hoverAmount(id), overRow ? 1.f : 0.f);
+    const auto inner = w::inset(r, p.dp(6.f), p.dp(3.f));
+    if (selected) {
+        // выбранный: мягкая заливка акцентом и полоса слева, видно краем глаза
+        p.round(inner, p.dp(8.f), w::mix(theme::surfaceTop, theme::accent, .13f + hover * .04f));
+        p.roundGradient(D2D1::RectF(inner.left, inner.top + p.dp(12.f), inner.left + p.dp(3.f), inner.bottom - p.dp(12.f)),
+                        p.dp(1.5f), theme::accentBright, theme::accent, Grad::Vertical);
+    } else if (hover > 0.f) {
+        p.round(inner, p.dp(12.f), alpha(theme::text, .05f * hover));
+    }
+    c.ui.zone(r, id);
 
     const float cy = (r.top + r.bottom) / 2.f;
-    w::flagAvatar(c.ui, D2D1::Point2F(r.left + p.dp(36.f), cy), p.dp(16.f), server.flag, broken);
+    w::flagAvatar(c.ui, D2D1::Point2F(r.left + p.dp(36.f), cy), p.dp(15.f), server.flag, broken);
 
     const float left = r.left + p.dp(68.f);
-    float right = r.right - p.dp(16.f);
+    float right = r.right - p.dp(18.f);
 
     const bool favorite = c.state.favorites.count(server.id) > 0;
     D2D1_RECT_F del = D2D1::RectF(right - p.dp(30.f), cy - p.dp(15.f), right, cy + p.dp(15.f));
-    const bool overRow = c.ui.isHot(ActServerBase + index) || c.ui.isHot(ActServerDelete + index) ||
-                         c.ui.isHot(ActServerFav + index);
     if (overRow) {
         const bool overDel = c.ui.isHot(ActServerDelete + index);
         if (overDel) p.round(del, p.dp(9.f), alpha(theme::danger, 0.16f));
@@ -272,30 +485,28 @@ void ServersView::drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, i
         right -= p.dp(38.f);
     }
     if (selected) {
-        D2D1_POINT_2F at = D2D1::Point2F(right - p.dp(11.f), cy);
-        p.glow(at, p.dp(20.f), theme::accent, 0.30f);
-        p.circleGradient(at, p.dp(11.f), theme::primary, theme::accentDeep);
+        D2D1_POINT_2F at = D2D1::Point2F(right - p.dp(10.f), cy);
+        p.glow(at, p.dp(18.f), theme::accent, 0.28f);
+        p.circleGradient(at, p.dp(10.f), theme::primary, theme::accentDeep);
         p.text(glyph::check, Font::Icon,
-               D2D1::RectF(at.x - p.dp(11.f), at.y - p.dp(11.f), at.x + p.dp(11.f), at.y + p.dp(11.f)),
-               D2D1::ColorF(0xFFFFFF), Align::Center, VAlign::Middle);
-        right -= p.dp(32.f);
+               D2D1::RectF(at.x - p.dp(10.f), at.y - p.dp(10.f), at.x + p.dp(10.f), at.y + p.dp(10.f)),
+               theme::onPrimary, Align::Center, VAlign::Middle);
+        right -= p.dp(30.f);
     }
-    if (!broken) {
-        w::pingBadge(c.ui, D2D1::Point2F(right, cy), ping);
-        right -= w::pingWidth(p, ping) + p.dp(12.f);
-    }
+    if (!broken) right -= signal(p, D2D1::Point2F(right, cy), ping) + p.dp(16.f);
 
     p.text(text::wide(server.name), Font::TitleMedium,
-           D2D1::RectF(left, r.top + p.dp(11.f), right, cy + p.dp(1.f)),
-           broken ? theme::textMuted : theme::text, Align::Left, VAlign::Bottom);
+           D2D1::RectF(left, cy - p.dp(21.f), right, cy + p.dp(1.f)),
+           broken ? theme::textMuted : theme::text, Align::Left, VAlign::Middle);
 
-    const std::wstring label = text::wide(protocolLabel(server.protocol));
-    w::chip(c.ui, D2D1::Point2F(left, cy + p.dp(16.f)), label,
-            broken ? theme::textMuted : theme::accentBright);
-
-    const std::wstring tail = broken ? text::wide(server.unsupported) : text::wide(server.host);
-    p.text(tail, Font::BodyMedium,
-           D2D1::RectF(left + w::chipWidth(p, label) + p.dp(9.f), cy + p.dp(5.f), right, r.bottom - p.dp(6.f)),
+    // протокол и адрес одной строкой: метка-плашка на каждой строке шумела.
+    // Транспорт пишем только у серверов через Xray: XHTTP, mKCP и REALITY люди ищут глазами.
+    // Подпись провайдера ("для игр", "без рекламы") важнее адреса: её ставят для выбора.
+    std::wstring tail = text::wide(protocolLabel(server.protocol));
+    if (!server.xray.empty()) tail += L" " + text::wide(server.xray);
+    tail += L"  ·  " + (broken ? text::wide(server.unsupported)
+                               : text::wide(server.description.empty() ? server.host : server.description));
+    p.text(tail, Font::BodyMedium, D2D1::RectF(left, cy + p.dp(2.f), right, cy + p.dp(21.f)),
            theme::textMuted, Align::Left, VAlign::Middle);
 }
 
@@ -318,6 +529,7 @@ void ServersView::drawEmpty(ViewContext& c, D2D1_RECT_F area) {
     p.text(L"появятся здесь. Или начните с одного ключа.", Font::BodyLarge,
            D2D1::RectF(left, top + p.dp(201.f), textRight, top + p.dp(226.f)), theme::textMuted);
 
+    // Схема орбит — иллюстрация коллекции, без вымышленных серверов или показателей.
     const auto center = D2D1::Point2F(panel.left + width * .80f, top + p.dp(130.f));
     const float radius = std::min(p.dp(108.f), width * .145f);
     p.glow(center, radius * 1.65f, theme::accent, .13f);

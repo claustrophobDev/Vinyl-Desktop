@@ -5,8 +5,10 @@
 
 #include "core/Errors.h"
 #include "core/Flags.h"
+#include "core/Provider.h"
 #include "core/ProxyUri.h"
 #include "core/Text.h"
+#include "core/XrayConfig.h"
 #include "core/XrayJson.h"
 
 namespace LinkParser {
@@ -84,6 +86,38 @@ ParsedLink make(Protocol protocol, const std::string& name, const std::string& h
         link.unsupported = e.what();
     }
     return link;
+}
+
+// То же для серверов, которые поднимает Xray: выход кладём в xray, outbound остаётся пустым.
+template <class Build>
+ParsedLink makeXray(Protocol protocol, const std::string& name, const std::string& host, int port,
+                    const Params& p, Build build) {
+    ParsedLink link;
+    link.protocol = protocol;
+    link.name = name;
+    link.host = host;
+    link.port = port;
+    link.transport = XrayConfig::transportLabel(p);
+    try {
+        link.xray = build();
+    } catch (const NotSupportedError& e) {
+        link.unsupported = e.what();
+    }
+    return link;
+}
+
+Json xrayServer(const std::string& host, int port, const char* listKey, const Json& entry) {
+    Json node = Json::object();
+    node["address"] = host;
+    node["port"] = port;
+    Json settings = Json::object();
+    if (std::string(listKey) == "vnext") {
+        node["users"] = Json::array({ entry });
+    } else {
+        for (auto& [key, value] : entry.items()) node[key] = value;
+    }
+    settings[listKey] = Json::array({ node });
+    return settings;
 }
 
 std::vector<std::string> commaList(const std::string& value) {
@@ -181,8 +215,7 @@ Json transport(const Params& p) {
         t["type"] = "quic";
         return t;
     }
-    if (type == "xhttp" || type == "splithttp") throw NotSupportedError("XHTTP не поддерживается ядром sing-box");
-    if (type == "kcp" || type == "mkcp") throw NotSupportedError("mKCP не поддерживается ядром sing-box");
+    // REALITY, XHTTP и mKCP сюда не доходят: такие ссылки целиком уходят в Xray, см. XrayConfig::needed.
     throw NotSupportedError("Транспорт " + type + " не поддерживается");
 }
 
@@ -262,6 +295,18 @@ ParsedLink vless(const std::string& link) {
     checkAddress(u.host, u.port);
     if (uuid.empty()) throw LinkError("В ссылке нет UUID");
 
+    if (XrayConfig::needed(u) || XrayConfig::vlessEncrypted(u)) {
+        return makeXray(Protocol::Vless, u.name, u.host, u.port, u, [&] {
+            Json user = Json::object();
+            user["id"] = uuid;
+            const std::string encryption = u.q("encryption");
+            user["encryption"] = encryption.empty() ? "none" : encryption;
+            const std::string flow = text::lower(u.q("flow"));
+            if (text::startsWith(flow, "xtls-rprx-vision")) user["flow"] = flow;
+            return XrayConfig::outbound("vless", xrayServer(u.host, u.port, "vnext", user), u, u.host);
+        });
+    }
+
     return make(Protocol::Vless, u.name, u.host, u.port, false, [&] {
         Json out = outbound("vless", u.host, u.port);
         out["uuid"] = uuid;
@@ -321,8 +366,43 @@ ParsedLink vmess(const std::string& link) {
     p.map["servicename"] = field(json, "path");
     p.map["headertype"] = field(json, "type");
     p.map["allowinsecure"] = field(json, "allowInsecure");
+    // Для Xray: у mKCP пароль по обычаю v2rayN лежит в path, XHTTP кладёт режим в
+    // mode, а сложные блоки (extra, fm) бывают и строкой, и вложенным объектом.
+    auto nested = [&json](const char* key) {
+        auto it = json.find(key);
+        if (it == json.end()) return std::string();
+        return it->is_object() ? it->dump() : field(json, key);
+    };
+    p.map["mode"] = field(json, "mode");
+    if (p.map["mode"].empty() && (net == "xhttp" || net == "splithttp")) p.map["mode"] = field(json, "type");
+    if (text::lower(field(json, "tls")) == "reality") {
+        p.map["security"] = "reality";
+        p.map["pbk"] = field(json, "pbk");
+        p.map["sid"] = field(json, "sid");
+        p.map["spx"] = field(json, "spx");
+    }
+    p.map["extra"] = nested("extra");
+    p.map["fm"] = nested("fm");
+    p.map["seed"] = field(json, "seed");
+    if (p.map["seed"].empty() && (net == "kcp" || net == "mkcp")) p.map["seed"] = field(json, "path");
+    p.map["pcs"] = field(json, "pcs");
+    p.map["vcn"] = field(json, "vcn");
+    p.map["mtu"] = field(json, "mtu");
+    p.map["tti"] = field(json, "tti");
 
-    return make(Protocol::Vmess, text::trim(field(json, "ps")), host, port, false, [&] {
+    const std::string name = text::trim(field(json, "ps"));
+    if (XrayConfig::needed(p)) {
+        return makeXray(Protocol::Vmess, name, host, port, p, [&] {
+            Json user = Json::object();
+            user["id"] = uuid;
+            user["alterId"] = text::toInt(field(json, "aid"), 0);
+            const std::string scy = text::trim(field(json, "scy"));
+            user["security"] = scy.empty() ? "auto" : scy;
+            return XrayConfig::outbound("vmess", xrayServer(host, port, "vnext", user), p, host);
+        });
+    }
+
+    return make(Protocol::Vmess, name, host, port, false, [&] {
         Json out = outbound("vmess", host, port);
         out["uuid"] = uuid;
         std::string scy = text::trim(field(json, "scy"));
@@ -341,6 +421,14 @@ ParsedLink trojan(const std::string& link) {
     std::string password = text::urlDecode(u.userInfo);
     checkAddress(u.host, u.port);
     if (password.empty()) throw LinkError("В ссылке нет пароля");
+
+    if (XrayConfig::needed(u)) {
+        return makeXray(Protocol::Trojan, u.name, u.host, u.port, u, [&] {
+            Json entry = Json::object();
+            entry["password"] = password;
+            return XrayConfig::outbound("trojan", xrayServer(u.host, u.port, "servers", entry), u, u.host);
+        });
+    }
 
     return make(Protocol::Trojan, u.name, u.host, u.port, false, [&] {
         Json out = outbound("trojan", u.host, u.port);
@@ -598,6 +686,38 @@ bool isProxyLink(const std::string& s) {
     return schemeOf(s, protocol);
 }
 
+bool fromDeepLink(const std::string& link, std::string& payload) {
+    payload.clear();
+    std::string s = text::trim(link);
+    if (s.size() > 64 * 1024 || !text::isValidUtf8(s)) return false;
+    const std::string lower = text::lower(s.substr(0, std::min<size_t>(s.size(), 32)));
+    if (!text::startsWith(lower, "vinyl://")) return false;
+    s = s.substr(8);
+    std::string rest = text::lower(s.substr(0, std::min<size_t>(s.size(), 16)));
+    // Профиль маршрутов той же формы, что у Happ: vinyl://routing/add|onadd/<base64>, vinyl://routing/off.
+    if (text::startsWith(rest, "routing/")) {
+        for (unsigned char c : s) if (c < 0x20 || c == 0x7F) return false;
+        payload = "happ://" + s;
+        return true;
+    }
+    if (text::startsWith(rest, "import/")) s = s.substr(7);
+    else if (text::startsWith(rest, "add/")) s = s.substr(4);
+    else if (text::startsWith(rest, "import?url=")) s = s.substr(11);
+    else if (text::startsWith(rest, "import/?url=")) s = s.substr(12);
+    else return false;
+    // Кнопки панелей кодируют ссылку целиком: https%3A%2F%2F... Раскодированная
+    // осталась бы как есть: в ней уже есть "://".
+    if (s.find("://") == std::string::npos) s = text::urlDecode(s);
+    s = text::trim(s);
+    const std::string head = text::lower(s.substr(0, std::min<size_t>(s.size(), 16)));
+    if (!text::startsWith(head, "https://") && !text::startsWith(head, "http://") && !isProxyLink(s) &&
+        !text::startsWith(head, "happ://routing/")) return false;
+    // Управляющие символы в ссылке — признак склейки, а не адреса.
+    for (unsigned char c : s) if (c < 0x20 || c == 0x7F) return false;
+    payload = s;
+    return true;
+}
+
 ParsedLink parse(const std::string& link) {
     std::string s = text::trim(link);
     Protocol protocol;
@@ -619,6 +739,12 @@ ParsedLink parse(const std::string& link) {
 
 Proxy toProxy(const std::string& link, const std::string& tag) {
     ParsedLink parsed = parse(link);
+    if (!parsed.xray.is_null()) {
+        Proxy proxy;
+        proxy.xray = parsed.xray;
+        if (!tag.empty()) proxy.xray["tag"] = tag;
+        return proxy;
+    }
     if (parsed.outbound.is_null()) {
         throw NotSupportedError(parsed.unsupported.empty() ? "Сервер не поддерживается" : parsed.unsupported);
     }
@@ -657,10 +783,27 @@ bool toServer(const std::string& link, const std::string& subId, Server& out) {
     out.flag = flag;
     out.subscriptionId = subId;
     out.unsupported = text::sanitizeUtf8(parsed.unsupported);
+    out.xray = parsed.xray.is_null() ? std::string() : parsed.transport;
+    // Подпись провайдера под названием: ?serverDescription=..., как у Happ. Бывает и в base64.
+    out.description.clear();
+    try {
+        std::string description = provider::decodeText(ProxyUri::parse(out.link).q("serverDescription"));
+        std::erase_if(description, [](char c) { return static_cast<unsigned char>(c) < 0x20; });
+        if (description.size() > 60) description = text::sanitizeUtf8(description.substr(0, 60)) + "…";
+        out.description = description;
+    } catch (const std::exception&) {
+        // у ссылки нет привычного вида адреса — значит, и подписи нет
+    }
     return true;
 }
 
-std::vector<Server> parseSubscription(const std::string& body, const std::string& subId) {
+bool isSubscriptionNotice(const Server& server) {
+    // Панель кладёт текст предупреждения в имя ссылки с адресом из TEST-NET.
+    return !server.subscriptionId.empty() && server.host == "192.0.2.0";
+}
+
+std::vector<Server> parseSubscription(const std::string& body, const std::string& subId, bool* hasNotice) {
+    if (hasNotice) *hasNotice = false;
     std::string raw = text::trim(body);
     const std::string bom = "\xEF\xBB\xBF";
     if (text::startsWith(raw, bom)) raw = raw.substr(bom.size());
@@ -684,6 +827,10 @@ std::vector<Server> parseSubscription(const std::string& body, const std::string
     auto take = [&](const std::string& item) {
         Server server;
         if (!toServer(item, subId, server)) return;
+        if (isSubscriptionNotice(server)) {
+            if (hasNotice) *hasNotice = true;
+            return;
+        }
         if (!seen.insert(server.id).second) return;
         servers.push_back(server);
     };
@@ -703,6 +850,42 @@ std::vector<Server> parseSubscription(const std::string& body, const std::string
         for (const std::string& item : scanLinks(content)) take(item);
     }
     return servers;
+}
+
+std::shared_ptr<const Proxy> directTransport(const Server& selected, const Server& candidate,
+                                             const ServerAddresses& addresses) {
+    if (selected.subscriptionId.empty() || selected.subscriptionId != candidate.subscriptionId ||
+        selected.protocol != Protocol::Vless || candidate.protocol != Protocol::Vless ||
+        candidate.xray != "XHTTP" || !candidate.unsupported.empty()) return {};
+    const std::string name = serverBaseName(selected.name);
+    if (name.empty() || name != serverBaseName(candidate.name)) return {};
+
+    auto singleAddress = [&](const std::string& host) -> std::string {
+        if (text::isIp(host)) return host;
+        const auto it = addresses.find(text::lower(host));
+        if (it == addresses.end() || it->second.size() != 1 || !text::isIp(it->second.front())) return {};
+        return it->second.front();
+    };
+    try {
+        const auto first = ProxyUri::parse(selected.link);
+        const auto next = ProxyUri::parse(candidate.link);
+        const std::string transport = first.q("type");
+        if (first.scheme != "vless" || next.scheme != "vless" || first.userInfo.empty() ||
+            first.userInfo != next.userInfo || first.q("security") != "reality" || next.q("security") != "reality" ||
+            (!transport.empty() && transport != "tcp" && transport != "raw") || next.q("type") != "xhttp") return {};
+        const auto ip = singleAddress(first.host);
+        if (ip.empty() || singleAddress(next.host) != ip) return {};
+
+        Proxy proxy = toProxy(candidate.link);
+        const auto download = XrayConfig::downloadAddress(proxy.xray);
+        if (!download.empty() && singleAddress(download) != ip) return {};
+        XrayConfig::pinAddress(proxy.xray, addresses);
+        if (proxy.xray.at("settings").at("vnext").at(0).at("address") != ip ||
+            (!download.empty() && XrayConfig::downloadAddress(proxy.xray) != ip)) return {};
+        return std::make_shared<Proxy>(std::move(proxy));
+    } catch (const std::exception&) {
+        return {};
+    }
 }
 
 } // namespace LinkParser

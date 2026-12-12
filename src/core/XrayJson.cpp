@@ -90,10 +90,19 @@ void stream(const Json& settings, Query& q) {
         q.add("fp", str(tls, "fingerprint"));
         q.add("alpn", list(at(tls, "alpn")));
         if (at(tls, "allowInsecure").is_boolean() && at(tls, "allowInsecure").get<bool>()) q.add("allowInsecure", "1");
-        q.add("pbk", str(tls, "publicKey"));
+        // в новых Xray ключ REALITY называется password, publicKey — старое имя
+        std::string key = str(tls, "password");
+        if (key.empty()) key = str(tls, "publicKey");
+        q.add("pbk", key);
         q.add("sid", str(tls, "shortId"));
         q.add("spx", str(tls, "spiderX"));
+        q.add("pqv", str(tls, "mldsa65Verify"));
+        q.add("pcs", str(tls, "pinnedPeerCertSha256"));
+        q.add("vcn", str(tls, "verifyPeerCertByName"));
     }
+    // маскировка целиком, как её делятся в ссылках: параметром fm
+    const Json& finalmask = at(settings, "finalmask");
+    if (finalmask.is_object() && !finalmask.empty()) q.add("fm", finalmask.dump());
 
     if (network == "ws" || network == "httpupgrade") {
         const Json& ws = at(settings, network == "ws" ? "wsSettings" : "httpupgradeSettings");
@@ -113,6 +122,16 @@ void stream(const Json& settings, Query& q) {
         q.add("path", str(xh, "path"));
         q.add("host", str(xh, "host"));
         q.add("mode", str(xh, "mode"));
+        const Json& extra = at(xh, "extra");
+        if (extra.is_object() && !extra.empty()) q.add("extra", extra.dump());
+    } else if (network == "kcp" || network == "mkcp") {
+        // Старый mKCP: заголовок и seed прямо в kcpSettings. Новый держит их в finalmask, он выше.
+        const Json& kcp = at(settings, "kcpSettings");
+        const std::string header = str(at(kcp, "header"), "type");
+        if (!header.empty()) q.add("headerType", header);
+        q.add("seed", str(kcp, "seed"));
+        if (num(kcp, "mtu") > 0) q.add("mtu", std::to_string(num(kcp, "mtu")));
+        if (num(kcp, "tti") > 0) q.add("tti", std::to_string(num(kcp, "tti")));
     } else if (network == "tcp") {
         // маскировка под http прячется глубоко: tcpSettings.header.request
         const Json& header = at(at(settings, "tcpSettings"), "header");
@@ -139,8 +158,11 @@ std::string link(const Json& config, const Json& out) {
     std::string tail = "#" + text::urlEncode(name(config, out));
 
     if (protocol == "vless" || protocol == "vmess") {
-        const Json& node = first(at(settings, "vnext"));
-        const Json& user = first(at(node, "users"));
+        // Старый вид: settings.vnext[0].users[0]. Xray 26 пишет то же плоско, прямо в
+        // settings: address, port, id, encryption, flow — так отдают свежие панели.
+        const Json& vnext = first(at(settings, "vnext"));
+        const Json& node = vnext.is_object() ? vnext : settings;
+        const Json& user = vnext.is_object() ? first(at(node, "users")) : settings;
         std::string host = str(node, "address");
         int port = num(node, "port");
         std::string id = str(user, "id");
@@ -148,6 +170,10 @@ std::string link(const Json& config, const Json& out) {
 
         Query q;
         stream(streamSettings, q);
+        // Мультиплексирование провайдер включает вместе с маскировкой (XMC): много
+        // потоков в одном соединении, чтобы оно жило долго, как игровая сессия.
+        const Json& mux = at(out, "mux");
+        if (mux.is_object() && at(mux, "enabled").is_boolean() && at(mux, "enabled").get<bool>()) q.add("mux", mux.dump());
         if (protocol == "vless") {
             std::string encryption = str(user, "encryption");
             q.add("encryption", encryption.empty() ? "none" : encryption);
@@ -174,6 +200,11 @@ std::string link(const Json& config, const Json& out) {
         v["sni"] = q.get("sni");
         v["alpn"] = q.get("alpn");
         v["fp"] = q.get("fp");
+        // поля для Xray: XHTTP, mKCP и маскировка; пустые не пишем
+        for (const char* key : { "mode", "extra", "fm", "seed", "mtu", "tti", "pcs", "vcn" }) {
+            const std::string value = q.get(key);
+            if (!value.empty()) v[key] = value;
+        }
         return "vmess://" + text::toBase64(v.dump());
     }
 
@@ -196,13 +227,24 @@ std::string link(const Json& config, const Json& out) {
         q.add("sni", str(tls, "serverName"));
         q.add("alpn", list(at(tls, "alpn")));
         if (at(tls, "allowInsecure").is_boolean() && at(tls, "allowInsecure").get<bool>()) q.add("insecure", "1");
+        // обфускация salamander у Xray лежит маской в finalmask.udp, в ссылке это obfs
+        const Json& udpMasks = at(at(streamSettings, "finalmask"), "udp");
+        if (udpMasks.is_array()) {
+            for (const Json& mask : udpMasks) {
+                if (text::lower(str(mask, "type")) != "salamander") continue;
+                q.add("obfs", "salamander");
+                q.add("obfs-password", str(at(mask, "settings"), "password"));
+                break;
+            }
+        }
 
         std::string scheme = version == 1 ? "hysteria" : "hysteria2";
         return scheme + "://" + text::urlEncode(auth) + "@" + host + ":" + std::to_string(port) + q.line + tail;
     }
 
     if (protocol == "trojan") {
-        const Json& node = first(at(settings, "servers"));
+        const Json& server = first(at(settings, "servers"));
+        const Json& node = server.is_object() ? server : settings;
         std::string host = str(node, "address");
         int port = num(node, "port");
         std::string password = str(node, "password");
@@ -214,7 +256,8 @@ std::string link(const Json& config, const Json& out) {
     }
 
     if (protocol == "shadowsocks") {
-        const Json& node = first(at(settings, "servers"));
+        const Json& server = first(at(settings, "servers"));
+        const Json& node = server.is_object() ? server : settings;
         std::string host = str(node, "address");
         int port = num(node, "port");
         std::string method = str(node, "method");

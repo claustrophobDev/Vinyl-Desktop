@@ -1,5 +1,7 @@
 build/
 build-release/
+# build-arm64, build-dev и прочие отдельные сборки
+build-*/
 out/
 .vs/
 .vscode/

@@ -27,6 +27,14 @@ std::wstring twoDigits(double value, const wchar_t* unit, int digits) {
 
 } // namespace
 
+std::wstring bitRate(long long bytesPerSecond) {
+    const double bits = 8.0 * bytesPerSecond;
+    if (bits >= 1e9) return twoDigits(bits / 1e9, L"Гбит/с", 1);
+    if (bits >= 1e6) return twoDigits(bits / 1e6, L"Мбит/с", 1);
+    if (bits >= 1e3) return twoDigits(bits / 1e3, L"Кбит/с", 1);
+    return std::to_wstring(bytesPerSecond * 8) + L" бит/с";
+}
+
 std::wstring speed(long long bytesPerSecond) {
     if (bytesPerSecond >= 1048576) return twoDigits(bytesPerSecond / 1048576.0, L"МБ/с", 1);
     if (bytesPerSecond >= 1024) return std::to_wstring(bytesPerSecond / 1024) + L" КБ/с";
@@ -102,6 +110,19 @@ std::wstring appsWord(size_t count) {
     if (mod10 == 1) return L"программа";
     if (mod10 >= 2 && mod10 <= 4) return L"программы";
     return L"программ";
+}
+
+std::wstring initial(const std::wstring& title) {
+    size_t start = 0;
+    // кавычки и пробелы в начале названия подписки буквой не считаем
+    while (start < title.size() && (title[start] == L' ' || title[start] == L'"' || title[start] == L'«')) ++start;
+    if (start >= title.size()) return std::wstring();
+    const wchar_t first = title[start];
+    if (first >= 0xD800 && first <= 0xDBFF && start + 1 < title.size()) return title.substr(start, 2);
+    if (first >= 0xDC00 && first <= 0xDFFF) return std::wstring();
+    std::wstring out(1, first);
+    CharUpperBuffW(out.data(), 1);
+    return out;
 }
 
 } // namespace fmt

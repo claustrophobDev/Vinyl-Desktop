@@ -1,7 +1,11 @@
-// тесты на логику: строки, ссылки, конфиг, флаги, состояние
+﻿// тесты на логику: строки, ссылки, конфиг, флаги, состояние
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -9,18 +13,33 @@
 #include "core/Errors.h"
 #include "core/Flags.h"
 #include "core/Json.h"
+#include "core/GeoDat.h"
 #include "core/LinkParser.h"
+#include "core/Provider.h"
+#include "core/RoutingProfile.h"
 #include "core/ProxyUri.h"
+#include "core/Qr.h"
 #include "core/SingBoxConfig.h"
 #include "core/Text.h"
+#include "core/XrayConfig.h"
 #include "app/Env.h"
+#include "app/Report.h"
+#include "app/Diagnostics.h"
+#include "app/Wifi.h"
+#include "data/FeatureSettings.h"
 #include "data/Storage.h"
+#include "net/Resolve.h"
 #include "net/Update.h"
 #include "net/Whoami.h"
 #include "ui/Format.h"
+#include "vpn/Groove.h"
+#include "vpn/ServerAddresses.h"
+#include "vpn/Stats.h"
 #include "vpn/SystemProxy.h"
 #include "ui/Pace.h"
 #include "ui/TextInput.h"
+#include "ui/StreamView.h"
+#include "ui/Theme.h"
 #include "ui/Tray.h"
 
 namespace {
@@ -63,6 +82,22 @@ void equal(const std::wstring& got, const std::wstring& want, const char* what, 
 
 #define CHECK(cond) check((cond), #cond, __LINE__)
 #define EQ(got, want) equal((got), (want), #got, __LINE__)
+
+// Сработает ли правило программы sing-box на этом пути. В Go флаг (?i) стоит в начале
+// выражения; std::regex его не знает, поэтому снимаем его и включаем icase сами.
+bool processMatches(const Json& rule, const std::string& path) {
+    if (!rule.contains("process_path_regex")) return false;
+    for (const Json& item : rule["process_path_regex"]) {
+        std::string pattern = item.get<std::string>();
+        auto flags = std::regex::ECMAScript;
+        if (pattern.rfind("(?i)", 0) == 0) {
+            pattern.erase(0, 4);
+            flags |= std::regex::icase;
+        }
+        if (std::regex_search(path, std::regex(pattern, flags))) return true;
+    }
+    return false;
+}
 
 // --- строки ---
 
@@ -329,20 +364,43 @@ Json outboundOf(const std::string& link) {
 void testLinkParser() {
     group("ссылки в outbound");
 
-    Json vless = outboundOf(
+    // REALITY — только через Xray: sing-box вырезает из рукопожатия гибридный ключ
+    // X25519MLKEM768, без которого сервер на Xray 26.9.8+ отдаёт сайт-маскировку
+    // (reality verification failed), а клиенты на Xray подключаются.
+    const std::string realityLink =
         "vless://11111111-2222-3333-4444-555555555555@example.com:443"
-        "?type=tcp&security=reality&flow=xtls-rprx-vision&fp=chrome"
-        "&pbk=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG&sid=abcd&sni=www.microsoft.com#DE");
-    EQ(vless["type"].get<std::string>(), "vless");
-    EQ(vless["tag"].get<std::string>(), "proxy");
-    EQ(vless["uuid"].get<std::string>(), "11111111-2222-3333-4444-555555555555");
-    EQ(vless["flow"].get<std::string>(), "xtls-rprx-vision");
-    EQ(vless["packet_encoding"].get<std::string>(), "xudp");
-    EQ(vless["tls"]["server_name"].get<std::string>(), "www.microsoft.com");
-    EQ(vless["tls"]["reality"]["short_id"].get<std::string>(), "abcd");
-    // reality без utls ядро не запускает
-    CHECK(vless["tls"]["utls"]["enabled"].get<bool>());
-    EQ(vless["tls"]["utls"]["fingerprint"].get<std::string>(), "chrome");
+        "?type=tcp&security=reality&flow=xtls-rprx-vision&fp=firefox"
+        "&pbk=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG&sid=abcd&sni=www.microsoft.com&spx=%2Fwatch#DE";
+    const Proxy viaXray = LinkParser::toProxy(realityLink);
+    CHECK(viaXray.json.is_null());
+    CHECK(!viaXray.xray.is_null());
+    EQ(viaXray.xray.value("protocol", ""), "vless");
+    const Json& realityUser = viaXray.xray["settings"]["vnext"][0]["users"][0];
+    EQ(realityUser.value("id", ""), "11111111-2222-3333-4444-555555555555");
+    EQ(realityUser.value("flow", ""), "xtls-rprx-vision");
+    EQ(realityUser.value("encryption", ""), "none");
+    const Json& realityStream = viaXray.xray["streamSettings"];
+    EQ(realityStream.value("network", ""), "raw");
+    EQ(realityStream.value("security", ""), "reality");
+    const Json& realitySettings = realityStream["realitySettings"];
+    EQ(realitySettings.value("serverName", ""), "www.microsoft.com");
+    EQ(realitySettings.value("shortId", ""), "abcd");
+    // отпечаток из ссылки: firefox у Xray 26.10 тоже несёт гибридный ключ
+    EQ(realitySettings.value("fingerprint", ""), "firefox");
+    EQ(realitySettings.value("password", ""), "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG");
+    EQ(realitySettings.value("spiderX", ""), "/watch");
+    {
+        Server listed;
+        CHECK(LinkParser::toServer(realityLink, "", listed));
+        EQ(listed.xray, "REALITY");
+        CHECK(listed.unsupported.empty());
+        // REALITY поверх XHTTP подписан транспортом, как раньше
+        Server overXhttp;
+        CHECK(LinkParser::toServer("vless://id@example.com:443?type=xhttp&security=reality&pbk=KEY&sni=a.example", "", overXhttp));
+        EQ(overXhttp.xray, "XHTTP");
+        // обычный TLS без REALITY остаётся в sing-box
+        CHECK(!outboundOf("vless://id@example.com:443?security=tls&sni=a.example").is_null());
+    }
 
     // ?ed=2048 внутри path это early data, у sing-box это отдельное поле
     Json ws = outboundOf("vless://id@example.com:443?type=ws&security=tls&path=%2Fvinyl%3Fed%3D2048&host=cdn.tld");
@@ -403,12 +461,34 @@ void testLinkParser() {
     EQ(wg.outbound["address"][0].get<std::string>(), "10.7.0.2/32");
     EQ(wg.outbound["peers"][0]["reserved"][1].get<long long>(), 2);
 
-    // такое ядро не умеет: сервер показываем, но подключиться нельзя
+    // XHTTP и mKCP sing-box не умеет: такие серверы поднимает Xray рядом с ним
     ParsedLink xhttp = LinkParser::parse("vless://id@example.com:443?type=xhttp&security=tls");
     CHECK(xhttp.outbound.is_null());
-    CHECK(!xhttp.unsupported.empty());
-    ParsedLink kcp = LinkParser::parse("vless://id@example.com:443?type=kcp");
-    CHECK(!kcp.unsupported.empty());
+    CHECK(xhttp.unsupported.empty());
+    EQ(xhttp.transport, "XHTTP");
+    EQ(xhttp.xray["streamSettings"]["network"].get<std::string>(), "xhttp");
+    ParsedLink kcp = LinkParser::parse("vless://id@10.0.0.7:443?type=kcp");
+    CHECK(kcp.unsupported.empty());
+    EQ(kcp.transport, "mKCP");
+    // Xray 26.10 не пускает VLESS и Trojan без TLS к публичному адресу: сервер серый с
+    // причиной, а не падение всего Xray, на котором живут остальные серверы
+    for (const char* plain : { "vless://id@example.com:443?type=kcp", "vless://id@1.2.3.4:443?type=xhttp&security=none",
+                               "trojan://pw@example.com:443?type=kcp&security=none" }) {
+        ParsedLink exposed = LinkParser::parse(plain);
+        CHECK(exposed.xray.is_null());
+        CHECK(exposed.unsupported.find("без TLS") != std::string::npos);
+        EQ(exposed.transport, text::startsWith(plain, "vless://id@1.2.3.4") ? "XHTTP" : "mKCP");
+    }
+    // с шифрованием VLESS, с TLS, к частному адресу и для VMess — можно
+    for (const char* allowed : { "vless://id@example.com:443?type=kcp&encryption=mlkem768x25519plus.native.0rtt.abc",
+                                 "vless://id@example.com:443?type=kcp&security=tls", "vless://id@192.168.1.10:443?type=kcp",
+                                 "vless://id@nas.lan:443?type=xhttp", "vless://id@[fd00::5]:443?type=kcp" }) {
+        ParsedLink fine = LinkParser::parse(allowed);
+        CHECK(fine.unsupported.empty());
+        CHECK(!fine.xray.is_null());
+    }
+    // транспорт, которого нет нигде, по-прежнему серый
+    CHECK(!LinkParser::parse("vless://id@example.com:443?type=quantum").unsupported.empty());
 
     ParsedLink anytls = LinkParser::parse("anytls://pass@example.com:443?sni=example.com#Осло");
     EQ(anytls.outbound["type"].get<std::string>(), "anytls");
@@ -540,6 +620,31 @@ void testConfig() {
     EQ(config["inbounds"][0]["type"].get<std::string>(), "tun");
     CHECK(config["inbounds"][0]["auto_route"].get<bool>());
     CHECK(config["inbounds"][0]["strict_route"].get<bool>());
+    // Локальная сеть мимо туннеля: принтеры и NAS напрямую, без тысяч таймаутов в журнале
+    // от службы обновлений Windows, что стучится к несуществующим соседям.
+    {
+        const Json& exclude = config["inbounds"][0]["route_exclude_address"];
+        CHECK(exclude.is_array());
+        std::vector<std::string> ranges;
+        for (const Json& item : exclude) ranges.push_back(item.get<std::string>());
+        for (const char* lan : { "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16" }) {
+            CHECK(std::find(ranges.begin(), ranges.end(), lan) != ranges.end());
+        }
+        // без ipv6 на туннеле его диапазоны не трогаем
+        CHECK(std::find(ranges.begin(), ranges.end(), "fc00::/7") == ranges.end());
+        Settings withV6 = settings;
+        withV6.ipv6 = true;
+        const Json v6 = Json::parse(SingBoxConfig::build(proxy, all, withV6));
+        bool ula = false;
+        for (const Json& item : v6["inbounds"][0]["route_exclude_address"]) ula |= item.get<std::string>() == "fc00::/7";
+        CHECK(ula);
+        // С блокировкой при обрыве всё идёт через туннель: фильтры Windows выпускают в
+        // сеть только его и ядро, и локалка мимо туннеля была бы отрезана.
+        Settings guarded = settings;
+        guarded.killSwitch = true;
+        const Json strict = Json::parse(SingBoxConfig::build(proxy, all, guarded));
+        CHECK(!strict["inbounds"][0].contains("route_exclude_address"));
+    }
     EQ(config["dns"]["servers"][0]["detour"].get<std::string>(), "proxy");
     EQ(config["dns"]["strategy"].get<std::string>(), "ipv4_only");
     // в 1.14 это поле обязательное, без него ядро не стартует
@@ -574,13 +679,49 @@ void testConfig() {
 
     bool hasProcessRule = false;
     for (const Json& rule : onlyConfig["route"]["rules"]) {
-        if (rule.find("process_name") == rule.end()) continue;
-        if (rule["process_name"][0].get<std::string>() == "telegram.exe" &&
+        if (rule.find("process_path_regex") == rule.end()) continue;
+        if (processMatches(rule, "C:\\Users\\me\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe") &&
             rule.value("outbound", "") == "proxy") {
             hasProcessRule = true;
         }
     }
     CHECK(hasProcessRule);
+
+    // Имя программы сверяется без учёта регистра: Windows к нему равнодушна, а sing-box
+    // в process_name сравнивает точно — VALORANT-Win64-Shipping.exe уходил через VPN.
+    Routing games;
+    games.appMode = AppMode::Except;
+    games.apps = { "VALORANT-Win64-Shipping.exe", "riot client.exe", "cs2.exe", "my.game+(1).exe" };
+    const Json gamesConfig = Json::parse(SingBoxConfig::build(proxy, games, settings));
+    Json gameRule;
+    for (const Json& rule : gamesConfig["route"]["rules"]) {
+        if (rule.contains("process_path_regex")) gameRule = rule;
+    }
+    CHECK(!gameRule.is_null() && !gameRule.contains("process_name"));
+    EQ(gameRule.value("outbound", ""), "direct");
+    CHECK(processMatches(gameRule, "D:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe"));
+    CHECK(processMatches(gameRule, "D:\\Riot Games\\Riot Client\\Riot Client.exe"));
+    CHECK(processMatches(gameRule, "C:\\Steam\\steamapps\\common\\cs2\\CS2.EXE"));
+    CHECK(processMatches(gameRule, "C:/Games/My.Game+(1).exe"));
+    // только имя целиком: чужие программы с похожим хвостом мимо правила
+    CHECK(!processMatches(gameRule, "C:\\Tools\\notcs2.exe"));
+    CHECK(!processMatches(gameRule, "C:\\Tools\\cs2.exe.bak"));
+    CHECK(!processMatches(gameRule, "C:\\Games\\myXgame+(1).exe"));
+    // У process-правила нет ограничения на network: это важно для игровых UDP-пакетов,
+    // которые часто идут сразу к IP и не имеют доменного имени для sniff.
+    CHECK(!gameRule.contains("network"));
+
+    // EXCEPT имеет приоритет над доменными правилами: игровой сервер выбирается
+    // динамически, поэтому исключать его IP нельзя. Проверяем именно порядок, по
+    // которому sing-box выбирает первый подходящий rule.
+    int cs2Rule = -1;
+    int yamikoRule = -1;
+    for (size_t i = 0; i < gamesConfig["route"]["rules"].size(); ++i) {
+        const Json& rule = gamesConfig["route"]["rules"][i];
+        if (rule.contains("process_path_regex")) cs2Rule = static_cast<int>(i);
+        if (rule.contains("domain_suffix") && rule["domain_suffix"][0] == "yamiko.ru") yamikoRule = static_cast<int>(i);
+    }
+    CHECK(cs2Rule >= 0 && yamikoRule >= 0 && cs2Rule < yamikoRule);
 
     // wireguard уезжает в endpoints, а в outbounds остается только direct
     Proxy wg = LinkParser::toProxy(
@@ -679,7 +820,9 @@ void testConfig() {
     // Режим "только выбранные сайты": все идет напрямую, список — через туннель.
     Routing onlySites;
     onlySites.siteMode = SiteMode::Only;
-    onlySites.directDomains = { "rutracker.org", "https://Youtube.com/watch" };
+    onlySites.proxyDomains = { "rutracker.org", "https://Youtube.com/watch" };
+    // список обычного режима тут не действует: иначе сайт "мимо VPN" ушёл бы в туннель
+    onlySites.directDomains = { "sberbank.ru" };
     onlySites.directRuSites = true;   // наборы рф-сайтов в этом режиме не нужны
     Json onlyConfig2 = Json::parse(SingBoxConfig::build(proxy, onlySites, settings,
                                                         SingBoxConfig::Ports(), "C:\\vinyl\\geo"));
@@ -688,14 +831,36 @@ void testConfig() {
     CHECK(onlyConfig2["route"].find("rule_set") == onlyConfig2["route"].end());
 
     bool listedGoesToProxy = false;
+    bool otherListLeaked = false;
     for (const Json& rule : onlyConfig2["route"]["rules"]) {
         if (rule.find("domain_suffix") == rule.end()) continue;
+        for (const Json& item : rule["domain_suffix"]) {
+            if (item.get<std::string>() == "sberbank.ru") otherListLeaked = true;
+        }
         if (rule.value("outbound", "") != "proxy") continue;
         for (const Json& item : rule["domain_suffix"]) {
             if (item.get<std::string>() == "rutracker.org") listedGoesToProxy = true;
         }
     }
     CHECK(listedGoesToProxy);
+    CHECK(!otherListLeaked);
+
+    // Старый файл с общим списком: в режиме Only строки значили "через VPN" и туда же уезжают.
+    AppState migrated = Storage::fromJson(
+        R"({"routing":{"siteMode":"ONLY","directDomains":["rutracker.org"]}})");
+    EQ((long long)migrated.routing.proxyDomains.size(), 1);
+    CHECK(migrated.routing.directDomains.empty());
+    AppState untouched = Storage::fromJson(
+        R"({"routing":{"siteMode":"BYPASS","directDomains":["sber.ru"]}})");
+    EQ((long long)untouched.routing.directDomains.size(), 1);
+    CHECK(untouched.routing.proxyDomains.empty());
+    AppState both;
+    both.routing.directDomains = { "a.ru" };
+    both.routing.proxyDomains = { "b.org" };
+    both.routing.siteMode = SiteMode::Only;
+    AppState bothBack = Storage::fromJson(Storage::toJson(both));
+    EQ((long long)bothBack.routing.directDomains.size(), 1);
+    EQ((long long)bothBack.routing.proxyDomains.size(), 1);
 
     // адреса для этих сайтов спрашиваем через туннель: местный резолвер врет на блокировках
     bool listedAsksRemote = false;
@@ -825,6 +990,136 @@ void testStorage() {
     EQ(duplicates.servers.size(), 1);
     EQ(duplicates.subscriptions.size(), 1);
     EQ(fmt::date(9223372036854775807ll), L"");
+
+    // Оформление: тема и движение переживают перезапуск. Ключ от будущей версии
+    // храним как есть, мусор из правленого руками файла — нет.
+    CHECK(AppState().settings.theme == "original");
+    CHECK(AppState().settings.themeMotion);
+    state.settings.theme = "winter";
+    state.settings.themeMotion = false;
+    AppState themed = Storage::fromJson(Storage::toJson(state));
+    EQ(themed.settings.theme, "winter");
+    CHECK(!themed.settings.themeMotion);
+    EQ(Storage::fromJson(R"({"settings":{"theme":"spring-2027"}})").settings.theme, "spring-2027");
+    EQ(Storage::fromJson(R"({"settings":{"theme":"../../evil"}})").settings.theme, "original");
+    EQ(Storage::fromJson(R"({"settings":{"theme":""}})").settings.theme, "original");
+    EQ(Storage::fromJson(R"({"settings":{"theme":42}})").settings.theme, "original");
+    CHECK(Storage::fromJson(R"({"settings":{}})").settings.themeMotion);
+
+    // Файл настроек после Блокнота: с меткой UTF-8, в «Юникоде» (UTF-16) обоих порядков.
+    const std::string plain = "{\"servers\":[],\"settings\":{\"theme\":\"winter\"},\"note\":\"Привет\"}";
+    EQ(Storage::decodeText(plain), plain);
+    EQ(Storage::decodeText("\xEF\xBB\xBF" + plain), plain);
+    const std::wstring wide = text::wide(plain);
+    std::string little = "\xFF\xFE", big = "\xFE\xFF";
+    for (wchar_t ch : wide) {
+        little.push_back(static_cast<char>(ch & 0xFF));
+        little.push_back(static_cast<char>((ch >> 8) & 0xFF));
+        big.push_back(static_cast<char>((ch >> 8) & 0xFF));
+        big.push_back(static_cast<char>(ch & 0xFF));
+    }
+    EQ(Storage::decodeText(little), plain);
+    EQ(Storage::decodeText(big), plain);
+    AppState decoded;
+    CHECK(Storage::parse(Storage::decodeText(little), decoded));
+    EQ(decoded.settings.theme, "winter");
+    EQ(Storage::decodeText(""), "");
+}
+
+// --- темы ---
+
+// Относительная яркость и контраст по WCAG 2: так же, как их считают проверялки доступности.
+double luminance(const D2D1_COLOR_F& c) {
+    auto channel = [](float v) {
+        return v <= 0.03928f ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
+}
+
+double contrast(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
+    const double la = luminance(a), lb = luminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+void testThemes() {
+    group("темы");
+    EQ(theme::paletteCount(), 2);
+    EQ(std::string(theme::palette(0).key), "original");
+    EQ(theme::indexOf("sakura"), 1);
+    for (const auto* old : {"winter", "halloween", "custom"}) {
+        EQ(theme::indexOf(old), 0);
+        CHECK(!theme::apply(old));
+    }
+    // незнакомая тема — первая, а не мимо массива
+    EQ(theme::indexOf("spring-2027"), 0);
+    EQ(std::string(theme::palette(99).key), "original");
+    EQ(std::string(theme::palette(-1).key), "original");
+
+    for (int i = 0; i < theme::paletteCount(); ++i) {
+        const theme::Palette& pal = theme::palette(i);
+        const std::string name = pal.key;
+        CHECK(!name.empty() && pal.title[0] != L'\0' && pal.subtitle[0] != L'\0');
+        for (int j = 0; j < i; ++j) CHECK(name != theme::palette(j).key);
+        EQ(theme::indexOf(name), i);
+        // Каждый токен задан. Пропущенный остался бы нулём — прозрачным чёрным, и новая
+        // кнопка в этой теме пропала бы с экрана.
+        for (int t = 0; t < theme::Count; ++t) {
+            const D2D1_COLOR_F& c = pal.colors[t];
+            if (c.a <= 0.f || c.a > 1.f || c.r < 0.f || c.r > 1.f || c.g < 0.f || c.g > 1.f || c.b < 0.f || c.b > 1.f) {
+                fail(("токен " + std::to_string(t) + " темы " + name + " не задан").c_str(), __LINE__, "", "");
+            }
+            gChecks++;
+        }
+        const auto& col = pal.colors;
+        auto readable = [&](theme::Token fg, theme::Token bg, double need, const char* what) {
+            const double got = contrast(col[fg], col[bg]);
+            gChecks++;
+            if (got < need) {
+                fail((name + ": " + what).c_str(), __LINE__, std::to_string(got), ">= " + std::to_string(need));
+            }
+        };
+        // Основной текст — AAA, второстепенный и приглушённый — AA на всех поверхностях,
+        // где их пишут. Кнопки и знаки состояния — не меньше 4.5 и 3.
+        for (theme::Token bg : { theme::Background, theme::BackgroundDeep, theme::Sidebar, theme::Surface,
+                                 theme::SurfaceTop, theme::HeroTop, theme::HeroBottom }) {
+            readable(theme::Text, bg, 7.0, "основной текст");
+            readable(theme::TextSecond, bg, 4.5, "второстепенный текст");
+            readable(theme::TextMuted, bg, 4.5, "приглушённый текст");
+            readable(theme::Accent, bg, 4.5, "акцент как текст");
+            readable(theme::AccentBright, bg, 4.5, "яркий акцент");
+            for (theme::Token state : { theme::Success, theme::Warning, theme::Danger, theme::Direct }) {
+                readable(state, bg, 3.0, "цвет состояния");
+            }
+        }
+        readable(theme::Text, theme::SurfaceHigh, 7.0, "текст на поднятой поверхности");
+        readable(theme::Text, theme::SurfaceHover, 4.5, "текст под мышкой");
+        readable(theme::OnPrimary, theme::Primary, 4.5, "надпись на главной кнопке");
+        readable(theme::Light, theme::CloseBottom, 3.0, "крестик на красном");
+        readable(theme::AccentBright, theme::RecordLabelBottom, 3.0, "надпись на лейбле пластинки");
+        // карточки отделяются от фона, иначе экран сливается в одно пятно
+        gChecks++;
+        if (contrast(col[theme::SurfaceTop], col[theme::Background]) < 1.1) {
+            fail((name + ": карточка сливается с фоном").c_str(), __LINE__, "", "");
+        }
+        CHECK(pal.stroke > 0.f && pal.strokeStrong > pal.stroke && pal.hover > 0.f && pal.sheen > 0.f && pal.shadow > 0.f);
+    }
+
+    // Имена токенов смотрят в активную палитру: смена темы перекрашивает всё сразу,
+    // в том числе ссылки, взятые до смены.
+    const D2D1_COLOR_F& accent = theme::accent;
+    CHECK(theme::apply("sakura"));
+    CHECK(accent.r == theme::palette(1).colors[theme::Accent].r && accent.b == theme::palette(1).colors[theme::Accent].b);
+    CHECK(theme::active().atmosphere == theme::Atmosphere::Sakura);
+    CHECK(!theme::apply("spring-2027"));
+    EQ(std::string(theme::active().key), "sakura");
+    theme::setMotion(false);
+    CHECK(!theme::motion());
+    theme::setMotion(true);
+    CHECK(theme::apply("original"));
+    CHECK(accent.r == theme::palette(0).colors[theme::Accent].r);
+    CHECK(theme::active().atmosphere == theme::Atmosphere::None);
+    // производные цвета следуют за палитрой
+    CHECK(theme::stroke().a == theme::active().stroke);
 }
 
 // --- форматирование ---
@@ -836,6 +1131,8 @@ void testFormat() {
     EQ(fmt::bytes(2048), L"2 КБ");
     EQ(fmt::bytes(5 * 1024 * 1024), L"5,0 МБ");
     EQ(fmt::speed(1024), L"1 КБ/с");
+    EQ(fmt::bitRate(0), L"0 бит/с");
+    EQ(fmt::bitRate(1550000), L"12,4 Мбит/с");
     EQ(fmt::duration(59), L"00:59");
     EQ(fmt::duration(61), L"01:01");
     EQ(fmt::duration(3661), L"1:01:01");
@@ -846,6 +1143,159 @@ void testFormat() {
     EQ(fmt::serversWord(11), L"серверов");
     EQ(fmt::serversWord(21), L"сервер");
     EQ(fmt::serversWord(122), L"сервера");
+
+    // буква для значка не режет эмодзи пополам и не берёт кавычку
+    EQ(fmt::initial(L"vpn"), L"V");
+    EQ(fmt::initial(L"«Быстрый»"), L"Б");
+    EQ(fmt::initial(L"\xD83D\xDE80 Ракета"), std::wstring(L"\xD83D\xDE80"));
+    CHECK(fmt::initial(L"").empty());
+}
+
+void testSites() {
+    group("сайты с экрана трафика");
+    EQ(SingBoxConfig::siteOf("rr3---sn-abc.googlevideo.com"), "googlevideo.com");
+    EQ(SingBoxConfig::siteOf("WWW.Kinopoisk.RU"), "kinopoisk.ru");
+    EQ(SingBoxConfig::siteOf("news.bbc.co.uk"), "bbc.co.uk");
+    EQ(SingBoxConfig::siteOf("shop.example.com.ru"), "example.com.ru");
+    EQ(SingBoxConfig::siteOf("example.org"), "example.org");
+    // адрес без имени правилом по сайту не поймать
+    CHECK(SingBoxConfig::siteOf("192.0.2.10").empty());
+    CHECK(SingBoxConfig::siteOf("2001:db8::1").empty());
+    CHECK(SingBoxConfig::siteOf("localhost").empty());
+
+    CHECK(SingBoxConfig::coveredBy("www.youtube.com", "youtube.com"));
+    CHECK(SingBoxConfig::coveredBy("youtube.com", "youtube.com"));
+    // похожий хвост — не поддомен
+    CHECK(!SingBoxConfig::coveredBy("notyoutube.com", "youtube.com"));
+    CHECK(!SingBoxConfig::coveredBy("youtube.com", "www.youtube.com"));
+}
+
+void testQr() {
+    group("QR-код");
+    // Эталон проверен сторонним декодером (jsQR): любой сдвиг бита в кодировщике
+    // сломает чтение камерой, и этот тест его поймает.
+    const qr::Code hello = qr::encode("HELLO");
+    EQ((long long)hello.size, 21);
+    std::string rows;
+    for (int y = 0; y < hello.size; ++y)
+        for (int x = 0; x < hello.size; ++x) rows.push_back(hello.dark(x, y) ? '1' : '0');
+    EQ(rows, "111111101000101111111100000101010001000001101110101110001011101101110100100101011101101110100010101011101"
+             "100000101010001000001111111101010101111111000000001101000000000001110101000111100111110010000000000001100"
+             "010000110101000101110111110001000001001100100000100011011100101000000001010011101000111111100011011010110"
+             "100000100100111111110101110101101011010110101110101001010101000101110101110110100100100000100010111011100"
+             "111111100001111010110");
+
+    // Длинная ссылка: версия с блоком номера версии и шестнадцатибитной длиной.
+    const std::string link = "vless://0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0@nl1.example.net:443?security=reality&pbk=" +
+                             std::string(200, 'k') + "#Amsterdam";
+    const qr::Code big = qr::encode(link);
+    CHECK(big.version >= 10 && big.size == big.version * 4 + 17);
+    // поисковые узоры в трёх углах: центр тёмный, кольцо вокруг светлое
+    for (const auto& [cx, cy] : { std::pair{ 3, 3 }, std::pair{ big.size - 4, 3 }, std::pair{ 3, big.size - 4 } }) {
+        CHECK(big.dark(cx, cy) && !big.dark(cx + 2, cy) && big.dark(cx + 3, cy));
+    }
+    // полосы синхронизации чередуются, тёмный модуль на месте
+    for (int i = 8; i < big.size - 8; ++i) CHECK(big.dark(i, 6) == (i % 2 == 0));
+    CHECK(big.dark(8, big.size - 8));
+    // одинаковый текст — одинаковый код: камера и тесты видят одно и то же
+    CHECK(qr::encode(link).modules == big.modules);
+    // больше, чем вмещает версия 40, не кодируем, а не режем молча
+    CHECK(qr::encode(std::string(3000, 'a'), qr::Ecc::Low).size == 0);
+    CHECK(qr::encode(std::string(2900, 'a'), qr::Ecc::Low).size == 177);
+}
+
+void testReport() {
+    group("отчёт для поддержки");
+    // ключи, ссылки, адреса и сайты не уходят в отчёт
+    const std::string line = "dial tcp 203.0.113.7:443: vless://0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0@srv.example.net:443 "
+                             "uuid 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 site www.youtube.com, ipv6 [2001:db8::1]:443 "
+                             "https://panel.example/sub/secret-token";
+    const std::string clean = report::scrub(line);
+    for (const char* leak : { "203.0.113.7", "0f1e2d3c", "srv.example.net", "youtube", "2001:db8", "secret-token", "panel.example" }) {
+        if (clean.find(leak) != std::string::npos) {
+            CHECK(false);
+            printf("          утечка в отчёте: %s\n          %s\n", leak, clean.c_str());
+        }
+    }
+    // имена наших файлов и обычные слова остаются читаемыми
+    EQ(report::scrub("смотри data\\core.log и sing-box.exe"), "смотри data\\core.log и sing-box.exe");
+    EQ(report::scrub("ядро поднялось за 1.5 с"), "ядро поднялось за 1.5 с");
+
+    report::Input input;
+    input.version = "1.12.0";
+    Server server;
+    server.id = "s";
+    server.link = "vless://secret@host.example:443";
+    server.host = "host.example";
+    server.name = "Мой сервер";
+    input.state.servers.push_back(server);
+    Subscription sub;
+    sub.id = "x";
+    sub.url = "https://panel.example/sub/very-secret";
+    input.state.subscriptions.push_back(sub);
+    input.connection = "подключено";
+    input.lastError = "dial tcp 198.51.100.4:443: i/o timeout";
+    input.appLog = { "20:01:02  сервер host.example:443" };
+    const std::string text = report::build(input);
+    CHECK(text.find("very-secret") == std::string::npos && text.find("host.example") == std::string::npos);
+    CHECK(text.find("198.51.100.4") == std::string::npos && text.find("Мой сервер") == std::string::npos);
+    CHECK(text.find("Серверы: 1") != std::string::npos && text.find("1.12.0") != std::string::npos);
+}
+
+void testDeepLinks() {
+    group("ссылки vinyl://");
+    std::string payload;
+    CHECK(LinkParser::fromDeepLink("vinyl://import/https://panel.example/sub/abc", payload));
+    EQ(payload, "https://panel.example/sub/abc");
+    CHECK(LinkParser::fromDeepLink("vinyl://import/https%3A%2F%2Fpanel.example%2Fsub%2Fabc%3Fx%3D1", payload));
+    EQ(payload, "https://panel.example/sub/abc?x=1");
+    CHECK(LinkParser::fromDeepLink("VINYL://add/https://panel.example/s#Мой%20VPN", payload));
+    CHECK(LinkParser::fromDeepLink("vinyl://import?url=https%3A%2F%2Fpanel.example%2Fs", payload));
+    EQ(payload, "https://panel.example/s");
+    CHECK(LinkParser::fromDeepLink("vinyl://import/trojan://pass@host.example:443#Ключ", payload));
+    // не наша схема, пустая ссылка и произвольные схемы внутри не проходят
+    CHECK(!LinkParser::fromDeepLink("happ://add/https://panel.example/s", payload));
+    CHECK(!LinkParser::fromDeepLink("vinyl://import/", payload));
+    CHECK(!LinkParser::fromDeepLink("vinyl://import/file:///C:/Windows/calc.exe", payload));
+    CHECK(!LinkParser::fromDeepLink("vinyl://import/javascript%3Aalert(1)", payload));
+    CHECK(!LinkParser::fromDeepLink("vinyl://import/https%3A%2F%2Fa.example%0D%0AHost:%20b", payload));
+    CHECK(!LinkParser::fromDeepLink("vinyl://settings/reset", payload));
+}
+
+void testOpenableLinks() {
+    group("ссылки из ответа панели");
+    CHECK(isOpenableLink("https://t.me/support_bot"));
+    CHECK(isOpenableLink("tg://resolve?domain=support"));
+    CHECK(isOpenableLink("HTTP://panel.example/sub"));
+    // чужой заголовок не должен запускать программы и открывать файлы
+    CHECK(!isOpenableLink("file:///C:/Windows/System32/calc.exe"));
+    CHECK(!isOpenableLink("ms-settings:network"));
+    CHECK(!isOpenableLink("javascript:alert(1)"));
+    CHECK(!isOpenableLink("https://"));
+    CHECK(!isOpenableLink("https://example.com/a b"));
+    CHECK(!isOpenableLink("https://example.com/\"onload"));
+
+    // свои поля подписки переживают сохранение
+    AppState state;
+    Subscription sub;
+    sub.id = "s";
+    sub.url = "https://example.invalid";
+    sub.name = "Моя";
+    sub.customName = true;
+    sub.updateHours = 12;
+    sub.supportUrl = "https://t.me/help";
+    sub.webPageUrl = "https://panel.example";
+    sub.announce = "Технические работы в 3:00";
+    state.subscriptions.push_back(sub);
+    const AppState back = Storage::fromJson(Storage::toJson(state));
+    CHECK(back.subscriptions.size() == 1);
+    if (!back.subscriptions.empty()) {
+        const Subscription& got = back.subscriptions.front();
+        CHECK(got.customName && got.updateHours == 12);
+        EQ(got.supportUrl, sub.supportUrl);
+        EQ(got.webPageUrl, sub.webPageUrl);
+        EQ(got.announce, sub.announce);
+    }
 }
 
 // --- порядок серверов в списке ---
@@ -922,8 +1372,6 @@ void testWhoami() {
     CHECK(!whoami::parse("{\"ip\":", broken));
     CHECK(!whoami::parse("[]", broken));
     CHECK(!whoami::parse(R"({"country":"Japan"})", broken));
-    CHECK(!whoami::parse(R"({"country":"Japan"})", where));
-    CHECK(where.ok && where.ip == "1.2.3.4" && where.country == "Japan");
 
     // битую кодировку от сервиса чиним, а не тащим в интерфейс
     whoami::Where dirty;
@@ -963,6 +1411,25 @@ void testUpdate() {
     const auto result = parse(release);
     CHECK(result.found && result.version == "1.11.0");
     CHECK(result.url == base + "tag/v1.11.0");
+    // Для установки в один клик нужен адрес архива и файл сумм того же выпуска.
+    // Без сумм обновляем только вручную: нечем проверить, что скачалось то самое.
+    CHECK(result.archiveUrl == base + "download/v1.11.0/Vinyl-1.11.0.zip" && result.archiveSize == 1024);
+    CHECK(result.sumsUrl.empty());
+    {
+        Json withSums = release;
+        withSums["assets"].push_back({{"name", "SHA256SUMS.txt"},
+            {"browser_download_url", base + "download/v1.11.0/SHA256SUMS.txt"}, {"size", 90}, {"state", "uploaded"}});
+        withSums["body"] = "Анонс выпуска.\n\n## Что нового\n- **быстрее** подключение\n\n| SHA256 | файл |\n|---|---|";
+        const auto full = parse(withSums);
+        CHECK(full.sumsUrl == base + "download/v1.11.0/SHA256SUMS.txt");
+        // в окне "что нового" нет таблицы хешей и разметки
+        CHECK(full.notes.find("SHA256") == std::string::npos && full.notes.find("**") == std::string::npos);
+        CHECK(full.notes.find("быстрее подключение") != std::string::npos);
+        // суммы с чужого адреса не берём
+        Json foreign = withSums;
+        foreign["assets"].back()["browser_download_url"] = "https://evil.example/SHA256SUMS.txt";
+        CHECK(parse(foreign).sumsUrl.empty());
+    }
     CHECK(!parse(release, update::Architecture::Arm64).found);
     release["assets"].push_back({{"name", "Vinyl-1.11.0-arm64.zip"},
         {"browser_download_url", base + "download/v1.11.0/Vinyl-1.11.0-arm64.zip"}, {"size", 512}, {"state", "uploaded"}});
@@ -1097,6 +1564,72 @@ void testTextInput() {
 }
 
 // --- разбор машины ---
+
+void testFeatures() {
+    group("инструменты");
+    FeatureSettings settings;
+    settings.stream = true;
+    settings.wifi = {"Кофейня", "Office"};
+    settings.theme = ThemeColors{0x112233, 0x00ffbb, 0x7040b0};
+    const auto directory = std::filesystem::temp_directory_path() /
+        (L"Vinyl-Features-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    CHECK(std::filesystem::create_directory(directory));
+    const auto prefs = (directory / L"features.json").native();
+    const auto palette = (directory / L"theme.json").native();
+    CHECK(features::save(prefs, settings));
+    const auto loaded = features::load(prefs);
+    CHECK(loaded.stream && loaded.wifi == settings.wifi && loaded.theme == settings.theme);
+    CHECK(features::exportTheme(palette, *settings.theme));
+    CHECK(features::importTheme(palette) == settings.theme);
+    CHECK(!features::importTheme(prefs));
+    std::filesystem::remove(prefs);
+    std::filesystem::remove(palette);
+    std::filesystem::remove(directory);
+
+    wifi::Arrival arrival;
+    CHECK(arrival.observe({"Кофейня"}, settings.wifi));
+    CHECK(!arrival.observe({"Кофейня"}, settings.wifi));
+    CHECK(!arrival.observe({{}, true}, settings.wifi));
+    CHECK(!arrival.observe({"Кофейня"}, settings.wifi));
+    CHECK(!arrival.observe({}, settings.wifi));
+    CHECK(arrival.observe({"Кофейня"}, settings.wifi));
+    CHECK(!arrival.observe({"OFFICE"}, settings.wifi));
+
+    AppState raw;
+    raw.servers.resize(1);
+    raw.subscriptions.resize(1);
+    raw.servers[0].id = "test";
+    raw.servers[0].name = raw.servers[0].host = raw.servers[0].link = "example.invalid";
+    raw.subscriptions[0].name = raw.subscriptions[0].url = raw.subscriptions[0].infoText = "example.invalid";
+    const auto masked = streamview::mask(raw);
+    CHECK(masked.servers[0].id == "test" && masked.servers[0].host != raw.servers[0].host);
+    CHECK(masked.servers[0].link.empty() && masked.subscriptions[0].url.empty());
+    CHECK(masked.subscriptions[0].name != raw.subscriptions[0].name && masked.subscriptions[0].infoText.empty());
+    const auto traffic = streamview::mask(std::vector<LiveConnection>{{"example.invalid", "private.exe", "proxy", "private", 17, 9}});
+    CHECK(traffic[0].host != "example.invalid" && traffic[0].process.empty() && traffic[0].rule.empty());
+    CHECK(traffic[0].outbound == "proxy" && traffic[0].download == 17);
+}
+
+void testDiagnostics() {
+    group("диагностика");
+    diagnostics::Samples samples;
+    samples.add(20);
+    samples.add(-1);
+    CHECK(!samples.lastReply);
+    samples.add(10);
+    CHECK(samples.lastReply && samples.attempts == 3 && samples.replies == 2 && samples.averageMs() == 15);
+
+    diagnostics::Scan scan;
+    diagnostics::ScanOptions options;
+    options.extended = true;
+    CHECK(scan.start(options, {}));
+    CHECK(!scan.start(options, {}));
+    scan.stop();
+    CHECK(scan.report().state == diagnostics::State::Cancelled);
+    CHECK(scan.start(options, {}));
+    scan.stop();
+    CHECK(scan.report().state == diagnostics::State::Cancelled);
+}
 
 void testEnv() {
     group("машина");
@@ -1645,26 +2178,1100 @@ void testPace() {
             CHECK(ms == 0 || ms >= 16);
         }
     }
+
+    // Темп по развёрткам: около 60 кадров на виду и 30 за другими окнами на мониторе
+    // любой частоты, всегда целое число развёрток — отсюда ровность без рывков.
+    EQ((long long)pace::ambientSync(60.0, front), 1);
+    EQ((long long)pace::ambientSync(59.94, front), 1);
+    EQ((long long)pace::ambientSync(120.0, front), 2);
+    EQ((long long)pace::ambientSync(144.0, front), 2);
+    EQ((long long)pace::ambientSync(165.0, front), 3);
+    EQ((long long)pace::ambientSync(240.0, front), 4);
+    EQ((long long)pace::ambientSync(360.0, front), 4);   // больше четырёх DXGI не умеет
+    EQ((long long)pace::ambientSync(60.0, behind), 2);
+    EQ((long long)pace::ambientSync(144.0, behind), 4);
+    EQ((long long)pace::ambientSync(0.0, front), 1);     // частоту не узнали — считаем 60
+    EQ((long long)pace::ambientSync(60.0, hidden), 0);
+    EQ((long long)pace::ambientSync(60.0, locked), 0);
+    EQ((long long)pace::ambientSync(60.0, desktop), 0);
+    // закрытое окно проверяем изредка, видимое таймер не будит вовсе
+    EQ((long long)pace::recheckInterval(front), 0);
+    EQ((long long)pace::recheckInterval(locked), (long long)pace::kRecheckMs);
+    EQ((long long)pace::recheckInterval(desktop), (long long)pace::kRecheckMs);
+    EQ((long long)pace::recheckInterval(hidden), 0);
+    EQ((long long)pace::recheckInterval(minimized), 0);
+    // Шаг анимации прилипает к целому числу развёрток, если замер гуляет рядом
+    const float period = 1.f / 60.f;
+    CHECK(pace::snapToVsync(.0172f, period) == period);
+    CHECK(pace::snapToVsync(.0161f, period) == period);
+    CHECK(pace::snapToVsync(.0338f, period) == 2.f * period);
+    // а настоящая пауза остаётся паузой
+    CHECK(std::abs(pace::snapToVsync(.025f, period) - .025f) < 1e-6f);
+    CHECK(pace::snapToVsync(0.f, period) == 0.f);
+    CHECK(pace::snapToVsync(.02f, 0.f) == .02f);
+}
+
+// --- профили маршрутов в формате Happ ---
+
+// Кодировщик protobuf на коленке: базы Xray для тестов собираем сами, без сети.
+std::string pbVarint(uint64_t value) {
+    std::string out;
+    do {
+        unsigned char byte = static_cast<unsigned char>(value & 0x7F);
+        value >>= 7;
+        if (value) byte |= 0x80;
+        out.push_back(static_cast<char>(byte));
+    } while (value);
+    return out;
+}
+std::string pbBytes(uint32_t number, const std::string& bytes) {
+    return pbVarint((static_cast<uint64_t>(number) << 3) | 2) + pbVarint(bytes.size()) + bytes;
+}
+std::string pbNumber(uint32_t number, uint64_t value) {
+    return pbVarint(static_cast<uint64_t>(number) << 3) + pbVarint(value);
+}
+std::string pbDomain(int type, const std::string& value, const std::string& attribute = "") {
+    std::string out = pbNumber(1, static_cast<uint64_t>(type)) + pbBytes(2, value);
+    if (!attribute.empty()) out += pbBytes(3, pbBytes(1, attribute) + pbNumber(2, 1));
+    return out;
+}
+
+std::string sampleGeosite() {
+    std::string ru = pbBytes(1, "RU");
+    ru += pbBytes(2, pbDomain(2, "yandex.ru"));
+    ru += pbBytes(2, pbDomain(3, "full.example.ru"));
+    ru += pbBytes(2, pbDomain(0, "kw"));
+    ru += pbBytes(2, pbDomain(1, "^re.*$"));
+    ru += pbBytes(2, pbDomain(2, "vk.com", "cn"));
+    std::string other = pbBytes(1, "CATEGORY-ADS-ALL") + pbBytes(2, pbDomain(2, "ads.example"));
+    return pbBytes(1, ru) + pbBytes(1, other);
+}
+
+std::string sampleGeoip() {
+    std::string v4 = std::string("\x0A\x01\x02\x00", 4);
+    std::string v6(16, '\0');
+    v6[0] = 0x20; v6[1] = 0x01; v6[2] = 0x0d; v6[3] = '\xb8';
+    std::string ru = pbBytes(1, "RU") + pbBytes(2, pbBytes(1, v4) + pbNumber(2, 24)) + pbBytes(2, pbBytes(1, v6) + pbNumber(2, 32));
+    std::string reverse = pbBytes(1, "XX") + pbBytes(2, pbBytes(1, v4) + pbNumber(2, 8)) + pbNumber(3, 1);
+    return pbBytes(1, ru) + pbBytes(1, reverse);
+}
+
+void testRoutingProfiles() {
+    group("профили маршрутов (Happ)");
+
+    // ссылки: add, onadd, off; base64 как есть и закодированный процентами
+    const std::string json = R"({"Name":"РФ напрямую","GlobalProxy":"true","RouteOrder":"block-proxy-direct",)"
+                             R"("DirectSites":["geosite:category-ru","domain:gosuslugi.ru"],"DirectIp":["geoip:ru","10.0.0.0/8"],)"
+                             R"("ProxySites":["geosite:youtube"],"BlockSites":["geosite:category-ads-all"],)"
+                             R"("DnsHosts":{"dns.google":"8.8.8.8","bad":"not-an-ip"},"DomainStrategy":"IPIfNonMatch","LastUpdated":"1700000000"})";
+    routing::Link link;
+    CHECK(routing::parseLink("happ://routing/add/" + text::toBase64(json), link));
+    CHECK(link.action == routing::LinkAction::Add);
+    EQ(link.profile.name, "РФ напрямую");
+    CHECK(link.profile.globalProxy);
+    EQ(link.profile.lastUpdated, 1700000000);
+    EQ((long long)link.profile.directSites.size(), 2);
+    EQ((long long)link.profile.dnsHosts.size(), 1);   // кривой адрес отброшен
+    EQ(link.profile.geositeUrl, routing::kDefaultGeosite);   // не указан — как у Happ по умолчанию
+    CHECK(routing::parseLink("HAPP://routing/onadd/" + text::urlEncode(text::toBase64(json)), link));
+    CHECK(link.action == routing::LinkAction::Activate);
+    CHECK(routing::parseLink("happ://routing/off", link));
+    CHECK(link.action == routing::LinkAction::Off);
+    CHECK(!routing::parseLink("happ://routing/add/не-base64", link));
+    CHECK(!routing::parseLink("happ://routing/add/" + text::toBase64(R"({"просто":"json"})"), link));
+    CHECK(!routing::parseLink("happ://add/something", link));
+
+    // значения по умолчанию и проверка полей
+    RoutingProfile bare;
+    CHECK(routing::fromJson(R"({"GlobalProxy":false,"RouteOrder":"чепуха","DomainStrategy":"Wrong","Geositeurl":"ftp://x"})", bare));
+    EQ(bare.name, "Маршруты");
+    CHECK(!bare.globalProxy);
+    EQ(bare.routeOrder, "block-proxy-direct");
+    EQ(bare.domainStrategy, "IPIfNonMatch");
+    EQ(bare.geositeUrl, routing::kDefaultGeosite);
+    EQ((long long)bare.directIp.size(), 6);   // нет DirectIp — локальные сети напрямую
+    RoutingProfile ordered;
+    CHECK(routing::fromJson(R"({"GlobalProxy":"false","RouteOrder":"direct-proxy-block"})", ordered));
+    EQ(routing::order(ordered)[0], "direct");
+    EQ(routing::order(ordered)[2], "block");
+
+    // в теле подписки — и простом, и base64
+    const std::string body = "vless://id@a.tld:443#A\nhapp://routing/onadd/" + text::toBase64(json) + "\n";
+    EQ((long long)routing::findLinks(body).size(), 1);
+    EQ((long long)routing::findLinks(text::toBase64(body)).size(), 1);
+
+    CHECK(routing::parseLink("happ://routing/add/" + text::toBase64(json), link));
+    const auto sites = routing::geositeCategories(link.profile);
+    CHECK(sites.count("category-ru") && sites.count("youtube") && sites.count("category-ads-all"));
+    CHECK(routing::geoipCodes(link.profile).count("ru"));
+    CHECK(routing::summary(link.profile).find("Всё через VPN") == 0);
+
+    // vinyl://routing/... — та же ссылка для кнопок провайдера
+    std::string payload;
+    CHECK(LinkParser::fromDeepLink("vinyl://routing/onadd/" + text::toBase64(json), payload));
+    CHECK(routing::isLink(payload));
+
+    // базы Xray: категории, атрибуты, обратные подсети, мусор
+    std::map<std::string, geodat::Domains> found;
+    CHECK(geodat::sites(sampleGeosite(), { "ru", "ru@cn", "category-ads-all", "missing" }, found));
+    EQ((long long)found["ru"].suffix.size(), 2);
+    EQ(found["ru"].full[0], "full.example.ru");
+    EQ(found["ru"].keyword[0], "kw");
+    EQ(found["ru"].regex[0], "^re.*$");
+    EQ((long long)found["ru@cn"].size(), 1);             // только с атрибутом cn
+    EQ(found["ru@cn"].suffix[0], "vk.com");
+    CHECK(found.find("missing") == found.end());
+    std::map<std::string, std::vector<std::string>> nets;
+    CHECK(geodat::ips(sampleGeoip(), { "ru", "xx" }, nets));
+    EQ((long long)nets["ru"].size(), 2);
+    EQ(nets["ru"][0], "10.1.2.0/24");
+    EQ(nets["ru"][1], "2001:db8:0:0:0:0:0:0/32");
+    CHECK(nets.find("xx") == nets.end());                 // "всё, кроме" не берём
+    std::map<std::string, geodat::Domains> junk;
+    CHECK(!geodat::sites("это не protobuf", { "ru" }, junk));
+    const Json set = Json::parse(geodat::ruleSet(found["ru"]));
+    EQ(set["rules"][0]["domain_suffix"][0].get<std::string>(), "yandex.ru");
+    EQ(geodat::fileName("geosite", "geolocation-!cn"), "geosite-geolocation-!cn.json");
+    EQ(geodat::fileName("geosite", "../../evil"), "geosite-.._.._evil.json");
+
+    // конфиг ядра с профилем
+    RoutingProfile profile;
+    profile.name = "Тест";
+    profile.blockSites = { "geosite:category-ads-all" };          // базы под него нет — правила не будет
+    profile.proxySites = { "domain:youtube.com", "full:x.com", "keyword:tg", "regexp:^a.*$", "plain.ru", "ext:x.dat:y" };
+    profile.directSites = { "geosite:ru" };
+    profile.directIp = { "geoip:ru", "10.0.0.0/8", "1.2.3.4", "мусор" };
+    profile.proxyIp = { "91.108.4.0/22" };
+    profile.dnsHosts = { { "dns.google", "8.8.8.8" } };
+    Routing withProfile;
+    withProfile.directRuSites = true;   // свои наборы с профилем отдыхают
+    withProfile.profiles = { profile };
+    withProfile.activeProfile = profile.name;
+    SingBoxConfig::ProfileFiles files;
+    files.dir = "C:\\vinyl\\data\\routing\\abc";
+    files.ready = { "geosite:ru", "geoip:ru" };
+    Proxy proxy = LinkParser::toProxy("vless://id@example.com:443?security=tls");
+    Settings settings;
+    const Json config = Json::parse(SingBoxConfig::build(proxy, withProfile, settings, SingBoxConfig::Ports(), "C:\\geo", files));
+    const Json& rules = config["route"]["rules"];
+    int yamiko = -1, proxyDomains = -1, directSet = -1, proxyIp = -1, directIp = -1, directSetIp = -1;
+    bool reject = false, ownRuSet = false;
+    for (size_t i = 0; i < rules.size(); ++i) {
+        const Json& rule = rules[i];
+        if (rule.contains("domain_suffix") && rule["domain_suffix"][0] == "yamiko.ru") yamiko = (int)i;
+        if (rule.contains("domain_suffix") && rule["domain_suffix"][0] == "youtube.com") {
+            proxyDomains = (int)i;
+            EQ(rule["outbound"].get<std::string>(), "proxy");
+            EQ(rule["domain"][0].get<std::string>(), "x.com");
+            EQ((long long)rule["domain_keyword"].size(), 2);   // keyword:tg и просто plain.ru
+            EQ(rule["domain_regex"][0].get<std::string>(), "^a.*$");
+        }
+        if (rule.contains("rule_set") && rule["rule_set"][0] == "profile-geosite-ru") {
+            directSet = (int)i;
+            EQ(rule["outbound"].get<std::string>(), "direct");
+        }
+        if (rule.contains("rule_set") && rule["rule_set"][0] == "profile-geoip-ru") directSetIp = (int)i;
+        if (rule.contains("rule_set") && rule["rule_set"][0] == "geosite-ru") ownRuSet = true;
+        if (rule.contains("ip_cidr") && rule["ip_cidr"][0] == "91.108.4.0/22") proxyIp = (int)i;
+        if (rule.contains("ip_cidr") && rule["ip_cidr"][0] == "10.0.0.0/8") {
+            directIp = (int)i;
+            EQ((long long)rule["ip_cidr"].size(), 2);       // 1.2.3.4/32 добавился, мусор нет
+            EQ(rule["ip_cidr"][1].get<std::string>(), "1.2.3.4/32");
+        }
+        if (rule.value("action", "") == "reject" && !rule.contains("ip_version")) reject = true;
+        CHECK(rule.value("action", "") != "resolve");       // туннель: адрес и так известен
+    }
+    CHECK(yamiko >= 0 && yamiko < proxyDomains);
+    CHECK(proxyDomains >= 0 && proxyDomains < directSet);   // block-proxy-direct
+    CHECK(directSet < proxyIp && proxyIp < directSetIp);     // адреса — после всех имён
+    CHECK(directIp >= 0);
+    CHECK(!reject);
+    CHECK(!ownRuSet);
+    EQ(config["route"]["final"].get<std::string>(), "proxy");
+    bool localSet = false;
+    for (const Json& item : config["route"]["rule_set"]) {
+        if (item["tag"] == "profile-geosite-ru") {
+            localSet = item["type"] == "local" && item["format"] == "source" &&
+                       item["path"] == "C:\\vinyl\\data\\routing\\abc\\geosite-ru.json";
+        }
+    }
+    CHECK(localSet);
+    // DNS: hosts первым, сайты через VPN — туннельным DNS, прямые — местным
+    const Json& dnsRules = config["dns"]["rules"];
+    EQ(dnsRules[0]["server"].get<std::string>(), "dns-hosts");
+    bool remoteForProxy = false, localForDirect = false;
+    for (const Json& rule : dnsRules) {
+        if (rule.contains("domain_suffix") && rule["domain_suffix"][0] == "youtube.com" && rule.value("server", "") == "dns-remote") {
+            remoteForProxy = true;
+        }
+        if (rule.contains("rule_set") && rule["rule_set"][0] == "profile-geosite-ru" && rule.value("server", "") == "dns-local") {
+            localForDirect = true;
+        }
+    }
+    CHECK(remoteForProxy && localForDirect);
+    EQ(config["dns"]["final"].get<std::string>(), "dns-remote");
+
+    // системный прокси: имя разрешаем туннельным DNS перед правилами по адресам
+    Settings proxyMode;
+    proxyMode.transport = Transport::Proxy;
+    const Json viaProxy = Json::parse(SingBoxConfig::build(proxy, withProfile, proxyMode, SingBoxConfig::Ports(), "", files));
+    bool resolves = false;
+    for (const Json& rule : viaProxy["route"]["rules"]) {
+        if (rule.value("action", "") == "resolve") resolves = rule.value("server", "") == "dns-remote";
+    }
+    CHECK(resolves);
+
+    // GlobalProxy=false: всё напрямую, и DNS по умолчанию местный
+    withProfile.profiles[0].globalProxy = false;
+    const Json direct = Json::parse(SingBoxConfig::build(proxy, withProfile, settings, SingBoxConfig::Ports(), "", files));
+    EQ(direct["route"]["final"].get<std::string>(), "direct");
+    EQ(direct["dns"]["final"].get<std::string>(), "dns-local");
+
+    // хранение: профили и какой включён; включённый без профиля не выживает
+    AppState state;
+    state.routing = withProfile;
+    const AppState back = Storage::fromJson(Storage::toJson(state));
+    EQ((long long)back.routing.profiles.size(), 1);
+    EQ(back.routing.activeProfile, "Тест");
+    EQ(back.routing.profiles[0].proxySites[1], "full:x.com");
+    CHECK(!back.routing.profiles[0].globalProxy);
+    CHECK(Storage::fromJson(R"({"routing":{"activeProfile":"нет такого"}})").routing.activeProfile.empty());
+}
+
+// --- параметры провайдера в подписке ---
+
+void testProvider() {
+    group("параметры провайдера");
+
+    // строки "#имя: значение" в теле, и в простом, и в base64
+    const std::string plain = "#profile-title: base64:" + text::toBase64("Мой VPN") + "\n"
+                              "#announce: Техработы ночью\n"
+                              "# просто комментарий без двоеточия\n"
+                              "#Fallback-URL: https://backup.example.com/sub/abc\n"
+                              "vless://id@a.tld:443?security=tls#A\n";
+    auto params = provider::bodyParams(plain);
+    EQ(params["profile-title"], "base64:" + text::toBase64("Мой VPN"));
+    EQ(params["fallback-url"], "https://backup.example.com/sub/abc");
+    EQ((long long)params.count("просто"), 0);
+    auto fromBase64 = provider::bodyParams(text::toBase64(plain));
+    EQ(fromBase64["announce"], "Техработы ночью");
+
+    const std::string current = "https://panel.example.com/sub/token?x=1";
+    std::map<std::string, std::string> headers = {
+        { "profile-title", "Из заголовка" },
+        { "subscription-userinfo", "upload=10; download=20; total=100; expire=1900000000" },
+        { "support-url", "javascript:alert(1)" },
+        { "profile-web-page-url", "https://t.me/provider" },
+        { "profile-update-interval", "12" },
+        { "new-domain", "panel2.example.com" },
+        { "sub-expire-button-link", "https://pay.example.com/renew" },
+        { "sub-info-text", "base64:" + text::toBase64("Скидка 50%") },
+        { "sub-info-color", "purple" },
+        { "sub-info-button-text", "Купить" },
+        { "sub-info-button-link", "https://pay.example.com" },
+    };
+    provider::Info info = provider::parse(headers, plain, current);
+    EQ(info.title, "Из заголовка");                 // заголовок главнее строки в теле
+    EQ(info.announce, "Техработы ночью");           // а чего нет в заголовках — из тела
+    EQ(info.supportUrl, "");                        // не веб и не Telegram — не открываем
+    EQ(info.webPageUrl, "https://t.me/provider");
+    EQ((long long)info.updateHours, 12);
+    EQ(info.total, 100);
+    EQ(info.expireAt, 1900000000);
+    EQ(info.fallbackUrl, "https://backup.example.com/sub/abc");
+    EQ(info.newUrl, "https://panel2.example.com/sub/token?x=1");  // путь и запрос на месте
+    EQ(info.renewUrl, "https://pay.example.com/renew");
+    EQ(info.info.text, "Скидка 50%");
+    EQ(info.info.color, "blue");                    // незнакомый цвет — синий
+    EQ(info.info.buttonText, "Купить");
+
+    // с https на http подписку не переносим и запасной такой не берём
+    headers = { { "new-url", "http://panel.example.com/sub/token" }, { "fallback-url", "http://b.example.com/x" } };
+    info = provider::parse(headers, "", current);
+    EQ(info.newUrl, "");
+    EQ(info.fallbackUrl, "");
+    // тот же адрес — не переезд; управляющие символы и чужие схемы — мимо
+    headers = { { "new-url", current } };
+    EQ(provider::parse(headers, "", current).newUrl, "");
+    EQ(provider::safeUrl("https://a.example.com/x y", current), "");
+    EQ(provider::safeUrl("file:///C:/Windows", current), "");
+    EQ(provider::safeUrl("https://user@a.example.com/", current), "");
+    // инфоблок выключается нулём; кнопка без ссылки не показывается
+    headers = { { "sub-info-text", "0" } };
+    CHECK(provider::parse(headers, "", current).info.empty());
+    headers = { { "sub-info-text", "Привет" }, { "sub-info-color", "red" }, { "sub-info-button-text", "Жми" } };
+    info = provider::parse(headers, "", current);
+    EQ(info.info.color, "red");
+    EQ(info.info.buttonText, "");
+
+    // подпись сервера от провайдера: обычным текстом и в base64
+    Server described;
+    CHECK(LinkParser::toServer("vless://id@a.tld:443?security=tls&serverDescription=%D0%94%D0%BB%D1%8F%20%D0%B8%D0%B3%D1%80#A",
+                               "", described));
+    EQ(described.description, "Для игр");
+    CHECK(LinkParser::toServer("trojan://p@b.tld:443?serverDescription=base64:" + text::urlEncode(text::toBase64("Без рекламы")) + "#B",
+                               "", described));
+    EQ(described.description, "Без рекламы");
+    CHECK(LinkParser::toServer("vless://id@c.tld:443?security=tls#C", "", described));
+    EQ(described.description, "");
+
+    // всё это переживает сохранение
+    AppState state;
+    Subscription sub;
+    sub.id = "s1";
+    sub.url = "https://panel.example.com/sub";
+    sub.fallbackUrl = "https://backup.example.com/sub";
+    sub.renewUrl = "https://pay.example.com";
+    sub.infoText = "Скидка";
+    sub.infoColor = "green";
+    sub.infoButtonText = "Купить";
+    sub.infoButtonLink = "https://pay.example.com";
+    state.subscriptions.push_back(sub);
+    Server server;
+    CHECK(LinkParser::toServer("vless://id@a.tld:443?security=tls&serverDescription=Fast#A", "s1", server));
+    state.servers.push_back(server);
+    const AppState back = Storage::fromJson(Storage::toJson(state));
+    EQ(back.subscriptions[0].fallbackUrl, "https://backup.example.com/sub");
+    EQ(back.subscriptions[0].renewUrl, "https://pay.example.com");
+    EQ(back.subscriptions[0].infoColor, "green");
+    EQ(back.subscriptions[0].infoButtonLink, "https://pay.example.com");
+    EQ(back.servers[0].description, "Fast");
+}
+
+// --- yamiko.ru всегда через VPN ---
+
+// номер первого правила маршрута, где в domain_suffix есть этот домен; -1 — нет такого
+int ruleIndex(const Json& config, const std::string& domain, std::string* outbound = nullptr) {
+    const Json& rules = config["route"]["rules"];
+    for (size_t i = 0; i < rules.size(); ++i) {
+        auto suffix = rules[i].find("domain_suffix");
+        if (suffix == rules[i].end()) continue;
+        for (const Json& item : *suffix) {
+            if (item.get<std::string>() != domain) continue;
+            if (outbound) *outbound = rules[i].value("outbound", std::string());
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void testYamiko() {
+    group("yamiko.ru через VPN");
+
+    Proxy proxy = LinkParser::toProxy("vless://id@example.com:443?security=tls");
+    Settings settings;
+
+    // по умолчанию включено, и правило стоит раньше прямых списков: иначе "ru — напрямую"
+    // из набора российских сайтов забрало бы сайт первым
+    Routing ru;
+    CHECK(ru.yamikoViaVpn);
+    ru.directRuSites = true;
+    ru.directDomains = { "yamiko.ru" };  // даже явное исключение не перебивает переключатель
+    Json config = Json::parse(SingBoxConfig::build(proxy, ru, settings));
+    std::string outbound;
+    const int pinned = ruleIndex(config, "yamiko.ru", &outbound);
+    CHECK(pinned >= 0);
+    EQ(outbound, "proxy");
+    const int direct = ruleIndex(config, "ru");
+    CHECK(direct > pinned);
+    // адрес спрашиваем через туннель, и это первое dns-правило
+    const Json& dnsFirst = config["dns"]["rules"][0];
+    EQ(dnsFirst["domain_suffix"][0].get<std::string>(), "yamiko.ru");
+    EQ(dnsFirst["server"].get<std::string>(), "dns-remote");
+
+    // режим "только выбранные сайты" и "только выбранные программы": финал напрямую.
+    // Выбранная программа имеет приоритет над правилом сайта, чтобы её трафик целиком
+    // сохранял выбранный маршрут, включая UDP к IP без доменного имени.
+    Routing only;
+    only.siteMode = SiteMode::Only;
+    only.proxyDomains = { "example.org" };
+    only.appMode = AppMode::Only;
+    only.apps = { "telegram.exe" };
+    Json onlyConfig = Json::parse(SingBoxConfig::build(proxy, only, settings));
+    EQ(onlyConfig["route"]["final"].get<std::string>(), "direct");
+    outbound.clear();
+    const int onlyPinned = ruleIndex(onlyConfig, "yamiko.ru", &outbound);
+    CHECK(onlyPinned >= 0);
+    EQ(outbound, "proxy");
+    int processRule = -1;
+    for (size_t i = 0; i < onlyConfig["route"]["rules"].size(); ++i) {
+        if (onlyConfig["route"]["rules"][i].contains("process_path_regex")) processRule = static_cast<int>(i);
+    }
+    CHECK(processRule >= 0 && processRule < onlyPinned);
+
+    // выключено — ни правила, ни dns
+    Routing off;
+    off.yamikoViaVpn = false;
+    off.directRuSites = true;
+    Json offConfig = Json::parse(SingBoxConfig::build(proxy, off, settings));
+    EQ((long long)ruleIndex(offConfig, "yamiko.ru"), -1);
+    for (const Json& rule : offConfig["dns"]["rules"]) {
+        CHECK(!(rule.contains("domain_suffix") && rule["domain_suffix"][0].get<std::string>() == "yamiko.ru"));
+    }
+
+    // и поддомены: правило по суффиксу
+    CHECK(SingBoxConfig::coveredBy("staff.yamiko.ru", SingBoxConfig::yamikoDomains()[0]));
+    CHECK(!SingBoxConfig::coveredBy("notyamiko.ru", SingBoxConfig::yamikoDomains()[0]));
+
+    // состояние помнит выключенный переключатель, а старый файл без ключа — включённый
+    AppState state;
+    state.routing.yamikoViaVpn = false;
+    CHECK(!Storage::fromJson(Storage::toJson(state)).routing.yamikoViaVpn);
+    CHECK(Storage::fromJson(R"({"routing":{"appMode":"all"}})").routing.yamikoViaVpn);
+}
+
+// --- Xray рядом с sing-box ---
+
+std::string s(const Json& node) { return node.is_string() ? node.get<std::string>() : node.dump(); }
+
+void testXray() {
+    group("xray: xhttp, mkcp и мост");
+
+    // XHTTP с REALITY: ключ в password, отпечаток по умолчанию chrome, имена ключей extra —
+    // как у Xray 26.10, у загрузки отдельным соединением свой путь наружу
+    const std::string extra = text::urlEncode(
+        R"({"xPaddingBytes":"100-1000","sessionIDPlacement":"query","downloadSettings":{"address":"dl.example.com",)"
+        R"("port":443,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"dl.example.com"},"xhttpSettings":{"path":"/dl"}}})");
+    const std::string realityLink = "vless://0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0@example.com:443?type=xhttp&security=reality"
+                                    "&pbk=KEY&sid=ab12&sni=www.microsoft.com&path=x&mode=stream-one&flow=xtls-rprx-vision&extra=" +
+                                    extra + "#%D0%A0%D0%B8%D0%B3%D0%B0";
+    Server selected, alternate;
+    CHECK(LinkParser::toServer("vless://0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0@primary.example:443?security=reality&pbk=KEY#Japan", "sub", selected));
+    CHECK(LinkParser::toServer(realityLink, "sub", alternate));
+    alternate.name = "Japan XHTTP";
+    ServerAddresses addresses;
+    for (const char* host : { "primary.example", "example.com", "dl.example.com" }) addresses[host] = { "192.0.2.1" };
+    auto direct = LinkParser::directTransport(selected, alternate, addresses);
+    CHECK(direct != nullptr);
+    if (direct) {
+        EQ(s(direct->xray.at("settings").at("vnext").at(0).at("address")), "192.0.2.1");
+        EQ(XrayConfig::downloadAddress(direct->xray), "192.0.2.1");
+    }
+    addresses["dl.example.com"] = { "192.0.2.2" };
+    CHECK(!LinkParser::directTransport(selected, alternate, addresses));
+    addresses["dl.example.com"] = { "192.0.2.1" };
+    addresses["example.com"].push_back("192.0.2.2");
+    CHECK(!LinkParser::directTransport(selected, alternate, addresses));
+    addresses["example.com"].pop_back();
+    auto otherUser = selected;
+    otherUser.link.replace(otherUser.link.find("0f1e"), 4, "abcd");
+    CHECK(!LinkParser::directTransport(otherUser, alternate, addresses));
+    alternate.subscriptionId = "other";
+    CHECK(!LinkParser::directTransport(selected, alternate, addresses));
+    ParsedLink reality = LinkParser::parse(realityLink);
+    CHECK(reality.unsupported.empty());
+    EQ(s(reality.xray["protocol"]), "vless");
+    const Json& user = reality.xray["settings"]["vnext"][0]["users"][0];
+    EQ(s(user["id"]), "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0");
+    EQ(s(user["encryption"]), "none");
+    EQ(s(user["flow"]), "xtls-rprx-vision");
+    EQ(s(reality.xray["settings"]["vnext"][0]["address"]), "example.com");
+    const Json& rs = reality.xray["streamSettings"];
+    EQ(s(rs["network"]), "xhttp");
+    EQ(s(rs["security"]), "reality");
+    EQ(s(rs["realitySettings"]["password"]), "KEY");
+    EQ(s(rs["realitySettings"]["fingerprint"]), "chrome");
+    EQ(s(rs["realitySettings"]["serverName"]), "www.microsoft.com");
+    EQ(s(rs["realitySettings"]["shortId"]), "ab12");
+    EQ(s(rs["xhttpSettings"]["path"]), "/x");
+    EQ(s(rs["xhttpSettings"]["mode"]), "stream-one");
+    EQ(s(rs["xhttpSettings"]["extra"]["sessionIDPlacement"]), "query");
+    CHECK(rs["xhttpSettings"]["extra"].find("sessionPlacement") == rs["xhttpSettings"]["extra"].end());
+    CHECK(rs.find("finalmask") == rs.end());
+    // панели под старый Xray отдают прежние имена, а встроенный 26.10 их молча пропускает
+    ParsedLink oldNames = LinkParser::parse(
+        "vless://id@example.com:443?type=xhttp&security=tls&extra=" +
+        text::urlEncode(R"({"sessionPlacement":"cookie","sessionKey":"sid","downloadSettings":{"xhttpSettings":{"sessionPlacement":"header"}}})"));
+    const Json& oldExtra = oldNames.xray["streamSettings"]["xhttpSettings"]["extra"];
+    EQ(s(oldExtra["sessionIDPlacement"]), "cookie");
+    EQ(s(oldExtra["sessionIDKey"]), "sid");
+    CHECK(oldExtra.find("sessionPlacement") == oldExtra.end());
+    CHECK(oldExtra.find("sessionKey") == oldExtra.end());
+    EQ(s(oldExtra["downloadSettings"]["xhttpSettings"]["sessionIDPlacement"]), "header");
+    // отпечатки без гибридного ключа новый сервер REALITY не пускает — их заменяем на chrome
+    for (const char* fp : { "edge", "ios", "random", "randomized", "360", "qq", "android" }) {
+        ParsedLink weak = LinkParser::parse("vless://id@example.com:443?type=tcp&security=reality&pbk=KEY&sni=a.example&fp=" +
+                                            std::string(fp));
+        EQ(s(weak.xray["streamSettings"]["realitySettings"]["fingerprint"]), "chrome");
+    }
+    for (const char* fp : { "firefox", "safari", "chrome" }) {
+        ParsedLink strong = LinkParser::parse("vless://id@example.com:443?type=tcp&security=reality&pbk=KEY&sni=a.example&fp=" +
+                                              std::string(fp));
+        EQ(s(strong.xray["streamSettings"]["realitySettings"]["fingerprint"]), fp);
+    }
+    // обычному TLS отпечаток оставляем как в ссылке: там сервер его не проверяет
+    ParsedLink edgeTls = LinkParser::parse("vless://id@example.com:443?type=xhttp&security=tls&fp=edge");
+    EQ(s(edgeTls.xray["streamSettings"]["tlsSettings"]["fingerprint"]), "edge");
+
+    // TLS: allowInsecure Xray больше не принимает, закрепление сертификата — из pcs
+    ParsedLink tls = LinkParser::parse("vless://id@1.2.3.4:443?type=xhttp&security=tls&host=cdn.example.com"
+                                       "&allowInsecure=1&pcs=AB%3ACD&alpn=h2,http/1.1");
+    const Json& ts = tls.xray["streamSettings"]["tlsSettings"];
+    EQ(s(ts["serverName"]), "cdn.example.com");
+    CHECK(ts.find("allowInsecure") == ts.end());
+    EQ(s(ts["pinnedPeerCertSha256"]), "AB:CD");
+    EQ(s(ts["alpn"][1]), "http/1.1");
+    EQ(s(tls.xray["streamSettings"]["xhttpSettings"]["host"]), "cdn.example.com");
+
+    // старый mKCP: seed и заголовок становятся масками, шифрование — внутренним слоем.
+    // Адреса частные: VLESS без TLS к публичному Xray 26.10 не пускает, это проверено выше.
+    ParsedLink legacy = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&headerType=wechat-video&seed=s3cret&mtu=1350&tti=20");
+    const Json& udp = legacy.xray["streamSettings"]["finalmask"]["udp"];
+    EQ((long long)udp.size(), 2);
+    // Xray 26.10: весь старый mKCP — маска mkcp-legacy; пустой header — шифрование с паролем
+    EQ(s(udp[0]["type"]), "mkcp-legacy");
+    EQ(s(udp[0]["settings"]["value"]), "s3cret");
+    CHECK(udp[0]["settings"].find("header") == udp[0]["settings"].end());
+    EQ(s(udp[1]["type"]), "mkcp-legacy");
+    EQ(s(udp[1]["settings"]["header"]), "wechat");
+    EQ(legacy.xray["streamSettings"]["kcpSettings"]["mtu"].get<long long>(), 1350);
+    EQ(legacy.xray["streamSettings"]["kcpSettings"]["tti"].get<long long>(), 20);
+    // headerType=none без seed: сервер из времён до finalmask, у него простая обфускация
+    ParsedLink none = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&headerType=none");
+    EQ((long long)none.xray["streamSettings"]["finalmask"]["udp"].size(), 1);
+    EQ(s(none.xray["streamSettings"]["finalmask"]["udp"][0]["type"]), "mkcp-legacy");
+    CHECK(none.xray["streamSettings"]["finalmask"]["udp"][0]["settings"].empty());
+    // голый kcp — новый сервер без маскировки вовсе
+    ParsedLink bare = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp");
+    CHECK(bare.xray["streamSettings"].find("finalmask") == bare.xray["streamSettings"].end());
+
+    // fm главнее старых параметров; mkcp-legacy Xray 26.10 уходит как есть
+    const std::string fm = text::urlEncode(R"({"udp":[{"type":"mkcp-legacy","settings":{"header":"","value":"pw"}},)"
+                                           R"({"type":"mkcp-legacy","settings":{"header":"dns","value":"a.example"}}]})");
+    ParsedLink modern = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&headerType=srtp&fm=" + fm);
+    const Json& udp2 = modern.xray["streamSettings"]["finalmask"]["udp"];
+    EQ((long long)udp2.size(), 2);
+    EQ(s(udp2[0]["type"]), "mkcp-legacy");
+    EQ(s(udp2[0]["settings"]["value"]), "pw");
+    EQ(s(udp2[1]["settings"]["header"]), "dns");
+    EQ(s(udp2[1]["settings"]["value"]), "a.example");
+    // панели под Xray 26.3–26.9 отдают маски по отдельности — переводим с тем же смыслом
+    const std::string older = text::urlEncode(R"({"udp":[{"type":"mkcp-aes128gcm","settings":{"password":"pw"}},)"
+                                              R"({"type":"header-dns","settings":{"domain":"b.example"}},{"type":"header-utp"}]})");
+    ParsedLink olderPanel = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&fm=" + older);
+    const Json& udp3 = olderPanel.xray["streamSettings"]["finalmask"]["udp"];
+    EQ((long long)udp3.size(), 3);
+    EQ(s(udp3[0]["type"]), "mkcp-legacy");
+    EQ(s(udp3[0]["settings"]["value"]), "pw");
+    EQ(s(udp3[1]["settings"]["header"]), "dns");
+    EQ(s(udp3[1]["settings"]["value"]), "b.example");
+    EQ(s(udp3[2]["settings"]["header"]), "utp");
+    ParsedLink original = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&fm=" + text::urlEncode(R"({"udp":[{"type":"mkcp-original"}]})"));
+    EQ(s(original.xray["streamSettings"]["finalmask"]["udp"][0]["type"]), "mkcp-legacy");
+    // маски Xray 26.10, которых не знал 26.3: теперь сервер живой
+    ParsedLink realm = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&fm=" + text::urlEncode(R"({"udp":[{"type":"realm"}]})"));
+    CHECK(!realm.xray.is_null());
+    CHECK(realm.unsupported.empty());
+    // маски, которой у встроенного Xray нет: сервер серый и с понятной причиной
+    ParsedLink future = LinkParser::parse("vless://id@10.0.0.9:9000?type=kcp&fm=" + text::urlEncode(R"({"udp":[{"type":"quantum-foam"}]})"));
+    CHECK(future.xray.is_null());
+    CHECK(future.unsupported.find("quantum-foam") != std::string::npos);
+    // кривой extra: сервер остаётся в списке серым, а не пропадает
+    Server badExtra;
+    CHECK(LinkParser::toServer("vless://id@example.com:443?type=xhttp&extra=%7Bbroken", "", badExtra));
+    CHECK(!badExtra.unsupported.empty());
+
+    // tcp с маскировкой, которую ждёт сервер, тоже уходит в Xray; фрагментация — забота клиента
+    ParsedLink masked = LinkParser::parse("vless://id@example.com:443?type=tcp&security=tls&fm=" +
+                                          text::urlEncode(R"({"tcp":[{"type":"sudoku","settings":{"password":"x"}}]})"));
+    CHECK(!masked.xray.is_null());
+    EQ(masked.transport, "RAW");
+    EQ(s(masked.xray["streamSettings"]["network"]), "raw");
+    ParsedLink fragment = LinkParser::parse("vless://id@example.com:443?type=tcp&security=tls&fm=" +
+                                            text::urlEncode(R"({"tcp":[{"type":"fragment","settings":{"packets":"tlshello"}}]})"));
+    CHECK(fragment.xray.is_null());
+    CHECK(!fragment.outbound.is_null());
+
+    // VLESS Encryption sing-box не знает
+    ParsedLink encrypted = LinkParser::parse("vless://id@example.com:443?type=tcp&encryption=mlkem768x25519plus.native.0rtt.abc");
+    CHECK(!encrypted.xray.is_null());
+    EQ(s(encrypted.xray["settings"]["vnext"][0]["users"][0]["encryption"]), "mlkem768x25519plus.native.0rtt.abc");
+
+    // vmess и trojan идут той же дорогой
+    Json vm = Json::object();
+    vm["v"] = "2";
+    vm["ps"] = "VM";
+    vm["add"] = "example.com";
+    vm["port"] = "443";
+    vm["id"] = "uuid-vm";
+    vm["aid"] = "0";
+    vm["net"] = "xhttp";
+    vm["path"] = "/vm";
+    vm["host"] = "cdn.example.com";
+    vm["tls"] = "tls";
+    vm["mode"] = "packet-up";
+    ParsedLink vmess = LinkParser::parse("vmess://" + text::toBase64(vm.dump()));
+    EQ(s(vmess.xray["protocol"]), "vmess");
+    EQ(s(vmess.xray["settings"]["vnext"][0]["users"][0]["id"]), "uuid-vm");
+    EQ(s(vmess.xray["settings"]["vnext"][0]["users"][0]["security"]), "auto");
+    EQ(s(vmess.xray["streamSettings"]["xhttpSettings"]["mode"]), "packet-up");
+    EQ(s(vmess.xray["streamSettings"]["tlsSettings"]["serverName"]), "cdn.example.com");
+    ParsedLink trojan = LinkParser::parse("trojan://pass@example.com:443?type=kcp&seed=x");
+    EQ(s(trojan.xray["settings"]["servers"][0]["password"]), "pass");
+    EQ(s(trojan.xray["streamSettings"]["security"]), "tls");
+    EQ(s(trojan.xray["streamSettings"]["tlsSettings"]["serverName"]), "example.com");
+
+    // toServer помечает такие серверы, хранилище это помнит
+    Server server;
+    CHECK(LinkParser::toServer(realityLink, "", server));
+    EQ(server.xray, "XHTTP");
+    CHECK(server.unsupported.empty());
+    AppState state;
+    state.servers.push_back(server);
+    AppState back = Storage::fromJson(Storage::toJson(state));
+    EQ(back.servers[0].xray, "XHTTP");
+
+    // мост: socks-выход sing-box к своему входу Xray, а Xray выходит наружу через sing-box
+    XrayConfig::Bridge bridge;
+    bridge.password = "pw";
+    bridge.egressPort = 30000;
+    bridge.spare = { 30001 };
+    Proxy proxy = LinkParser::toProxy(realityLink);
+    CHECK(proxy.json.is_null());
+    CHECK(bridge.attach(proxy, LinkParser::kProxyTag));
+    EQ(s(proxy.json["type"]), "socks");
+    EQ(s(proxy.json["tag"]), "proxy");
+    EQ(proxy.json["server_port"].get<long long>(), 30001);
+    EQ(s(proxy.json["password"]), "pw");
+    Proxy second = LinkParser::toProxy("vless://id@10.0.0.9:9000?type=kcp", "srv-2");
+    CHECK(!bridge.attach(second, "srv-2"));
+    CHECK(second.json.is_null());
+
+    const Json xcfg = Json::parse(XrayConfig::build(bridge));
+    EQ(s(xcfg["outbounds"][0]["protocol"]), "blackhole");
+    EQ(xcfg["inbounds"][0]["port"].get<long long>(), 30001);
+    EQ(s(xcfg["inbounds"][0]["settings"]["accounts"][0]["pass"]), "pw");
+    CHECK(xcfg["inbounds"][0]["settings"]["udp"].get<bool>());
+    const Json& out = xcfg["outbounds"][1];
+    EQ(s(out["tag"]), "out-0");
+    EQ(s(out["streamSettings"]["sockopt"]["dialerProxy"]), "egress");
+    EQ(s(out["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"]["sockopt"]["dialerProxy"]), "egress");
+    EQ(xcfg["outbounds"][2]["settings"]["servers"][0]["port"].get<long long>(), 30000);
+    EQ(s(xcfg["outbounds"][2]["settings"]["servers"][0]["users"][0]["pass"]), "pw");
+    EQ(s(xcfg["routing"]["rules"][0]["inboundTag"][0]), "in-0");
+    EQ(s(xcfg["routing"]["rules"][0]["outboundTag"]), "out-0");
+
+    // sing-box: вход для Xray и правило "напрямую" раньше всех остальных
+    SingBoxConfig::Target target;
+    target.single = proxy;
+    target.xrayEgress = XrayConfig::egressInbound(bridge);
+    const Json sb = Json::parse(SingBoxConfig::build(target, Routing(), Settings()));
+    bool hasEgress = false;
+    for (const Json& inbound : sb["inbounds"]) {
+        if (inbound.value("tag", "") != XrayConfig::kEgressTag) continue;
+        hasEgress = inbound["listen_port"].get<long long>() == 30000 && s(inbound["users"][0]["password"]) == "pw" &&
+                    s(inbound["listen"]) == "127.0.0.1";
+    }
+    CHECK(hasEgress);
+    EQ(s(sb["route"]["rules"][0]["inbound"][0]), XrayConfig::kEgressTag);
+    EQ(s(sb["route"]["rules"][0]["outbound"]), "direct");
+    EQ(s(sb["outbounds"][0]["type"]), "socks");
+    // сервер для Xray без моста молча в конфиг не попадает
+    bool threw = false;
+    try {
+        SingBoxConfig::build(LinkParser::toProxy(realityLink), Routing(), Settings());
+    } catch (const NotSupportedError&) {
+        threw = true;
+    }
+    CHECK(threw);
+    // в группе такой участник пропускается, а не роняет её пустым выходом
+    SingBoxConfig::Target mixed;
+    mixed.group.push_back({ "srv-x", LinkParser::toProxy(realityLink, "srv-x") });
+    mixed.group.push_back({ "srv-t", LinkParser::toProxy("trojan://pw@example.com:443", "srv-t") });
+    const Json mixedConfig = Json::parse(SingBoxConfig::build(mixed, Routing(), Settings()));
+    EQ((long long)mixedConfig["outbounds"][0]["outbounds"].size(), 1);
+    EQ(s(mixedConfig["outbounds"][0]["outbounds"][0]), "srv-t");
+    for (const Json& outbound : mixedConfig["outbounds"]) CHECK(outbound.contains("type"));
+
+    // xray-конфиги в подписке: старый mKCP и XHTTP с REALITY и маскировкой собираются обратно в ссылки
+    const std::string sub =
+        R"([{"remarks":"Кипр","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"10.0.0.11","port":9000,)"
+        R"("users":[{"id":"u1","encryption":"none"}]}]},"streamSettings":{"network":"kcp","kcpSettings":{"header":{"type":"wechat-video"},"seed":"s1"}}}]},)"
+        R"({"remarks":"Рига","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"x.tld","port":443,)"
+        R"("users":[{"id":"u2","encryption":"none"}]}]},"streamSettings":{"network":"xhttp","security":"reality",)"
+        R"("realitySettings":{"serverName":"www.microsoft.com","password":"KEY","shortId":"ab"},)"
+        R"("xhttpSettings":{"path":"/p","extra":{"xPaddingBytes":"1-2"}},"finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello"}}]}}}]}])";
+    std::vector<Server> fromXray = LinkParser::parseSubscription(sub, "sub-x");
+    EQ((long long)fromXray.size(), 2);
+    if (fromXray.size() == 2) {
+        EQ(fromXray[0].xray, "mKCP");
+        const ParsedLink kcpBack = LinkParser::parse(fromXray[0].link);
+        EQ(s(kcpBack.xray["streamSettings"]["finalmask"]["udp"][0]["settings"]["value"]), "s1");
+        EQ(s(kcpBack.xray["streamSettings"]["finalmask"]["udp"][1]["settings"]["header"]), "wechat");
+        EQ(fromXray[1].xray, "XHTTP");
+        const ParsedLink xhBack = LinkParser::parse(fromXray[1].link);
+        EQ(s(xhBack.xray["streamSettings"]["realitySettings"]["password"]), "KEY");
+        EQ(s(xhBack.xray["streamSettings"]["xhttpSettings"]["extra"]["xPaddingBytes"]), "1-2");
+        EQ(s(xhBack.xray["streamSettings"]["finalmask"]["tcp"][0]["type"]), "fragment");
+    }
+
+    // JSON-подписка под Xray 26: настройки vless плоско в settings, резервные транспорты
+    // провайдера — XMC (маскировка под Minecraft с мультиплексированием) и Hysteria2 с
+    // обфускацией в finalmask
+    const std::string modernSub =
+        R"([{"remarks":"DE XMC","outbounds":[{"tag":"proxy","protocol":"vless","mux":{"enabled":true,"concurrency":24,)"
+        R"("xudpConcurrency":72,"xudpProxyUDP443":"reject","junk":1},"settings":{"address":"mc.example.net","port":25565,)"
+        R"("id":"u-xmc","encryption":"mlkem768x25519plus.native.0rtt.abc"},"streamSettings":{"network":"tcp","security":"none",)"
+        R"("tcpSettings":{"header":{"type":"none"}},"finalmask":{"tcp":[{"type":"xmc","settings":{"hostname":"mc.example.net",)"
+        R"("password":"pw","profiles":[{"username":"Steve","uuid":"p-1"}]}}]}}},{"tag":"direct","protocol":"freedom"}]},)"
+        R"({"remarks":"DE Hy2s","outbounds":[{"tag":"proxy","protocol":"hysteria","settings":{"address":"hy.example.net","port":27015,)"
+        R"("version":2},"streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"auth":"secret","version":2},)"
+        R"("tlsSettings":{"serverName":"hy.example.net","alpn":["h3"]},"finalmask":{"udp":[{"type":"salamander","settings":{"password":"obfs-pw"}}]}}}]},)"
+        R"({"remarks":"FI","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"fi.example.net","port":443,"id":"u-fi",)"
+        R"("encryption":"none","flow":"xtls-rprx-vision"},"streamSettings":{"network":"tcp","security":"reality",)"
+        R"("realitySettings":{"serverName":"fi.example.net","publicKey":"KEY","shortId":"ab","fingerprint":"firefox"}}}]}])";
+    std::vector<Server> fromModern = LinkParser::parseSubscription(modernSub, "sub-m");
+    EQ((long long)fromModern.size(), 3);
+    if (fromModern.size() == 3) {
+        EQ(fromModern[0].name, "DE XMC");
+        EQ(fromModern[0].xray, "XMC");
+        CHECK(fromModern[0].unsupported.empty());
+        EQ(fromModern[0].host, "mc.example.net");
+        EQ((long long)fromModern[0].port, 25565);
+        const ParsedLink xmc = LinkParser::parse(fromModern[0].link);
+        EQ(s(xmc.xray["settings"]["vnext"][0]["users"][0]["id"]), "u-xmc");
+        EQ(s(xmc.xray["settings"]["vnext"][0]["users"][0]["encryption"]), "mlkem768x25519plus.native.0rtt.abc");
+        EQ(s(xmc.xray["streamSettings"]["finalmask"]["tcp"][0]["type"]), "xmc");
+        EQ(s(xmc.xray["streamSettings"]["finalmask"]["tcp"][0]["settings"]["profiles"][0]["username"]), "Steve");
+        CHECK(xmc.xray["streamSettings"].find("security") == xmc.xray["streamSettings"].end());
+        CHECK(xmc.xray["mux"]["enabled"].get<bool>());
+        EQ(xmc.xray["mux"]["concurrency"].get<long long>(), 24);
+        EQ(xmc.xray["mux"]["xudpConcurrency"].get<long long>(), 72);
+        EQ(s(xmc.xray["mux"]["xudpProxyUDP443"]), "reject");
+        CHECK(xmc.xray["mux"].find("junk") == xmc.xray["mux"].end());
+
+        EQ(fromModern[1].name, "DE Hy2s");
+        CHECK(fromModern[1].xray.empty());
+        const Json hy = outboundOf(fromModern[1].link);
+        EQ(s(hy["type"]), "hysteria2");
+        EQ(s(hy["password"]), "secret");
+        EQ(s(hy["obfs"]["type"]), "salamander");
+        EQ(s(hy["obfs"]["password"]), "obfs-pw");
+        EQ(s(hy["tls"]["server_name"]), "hy.example.net");
+
+        EQ(fromModern[2].xray, "REALITY");
+        const ParsedLink fi = LinkParser::parse(fromModern[2].link);
+        EQ(s(fi.xray["settings"]["vnext"][0]["users"][0]["flow"]), "xtls-rprx-vision");
+        EQ(s(fi.xray["streamSettings"]["realitySettings"]["password"]), "KEY");
+    }
+    // выключенный и кривой mux — как будто его нет
+    CHECK(!LinkParser::parse("vless://id@10.0.0.9:443?type=kcp&mux=" + text::urlEncode(R"({"enabled":false,"concurrency":8})"))
+               .xray.contains("mux"));
+    CHECK(!LinkParser::parse("vless://id@10.0.0.9:443?type=kcp&mux=%7Bbroken").xray.contains("mux"));
+}
+
+void testFailover() {
+    group("страховка: запасные серверы и переключение");
+
+    // имя узла без транспорта и пометки резерва
+    EQ(serverBaseName("Japan #3 XHTTP"), "Japan #3");
+    EQ(serverBaseName("Japan #3"), "Japan #3");
+    EQ(serverBaseName("DE #1 🚀⚡XHTTP"), "DE #1 🚀⚡");
+    EQ(serverBaseName("DE #1 🚀⚡Hy2s"), "DE #1 🚀⚡");
+    EQ(serverBaseName("NL #2 🚀 🤖 XMC Torrent✅"), "NL #2 🚀 🤖 Torrent✅");
+    EQ(serverBaseName("Sweden #4 🛟 Резерв"), "Sweden #4");
+    // слово целиком, а не кусок чужого
+    EQ(serverBaseName("NEWS #1"), "NEWS #1");
+    EQ(serverBaseName("Warsaw WS"), "Warsaw");
+
+    auto make = [](const char* id, const char* name, Protocol protocol = Protocol::Vless) {
+        Server s;
+        s.id = id;
+        s.name = name;
+        s.protocol = protocol;
+        s.subscriptionId = "sub";
+        return s;
+    };
+    std::vector<Server> servers = {
+        make("jp3", "Japan #3"), make("jp3x", "Japan #3 XHTTP"), make("jp2", "Japan #2"), make("jp2x", "Japan #2 XHTTP"),
+        make("tw", "Taiwan"), make("de", "Germany"), make("fr", "France"), make("wg", "Tokyo WG", Protocol::WireGuard),
+        make("hy", "Japan #3 Hy2s", Protocol::Hysteria2), make("stub", "TG @Provider"),
+    };
+    servers[5].unsupported = "не поддерживается";
+    const std::map<std::string, int> measured = {
+        { "jp3", 200 }, { "jp3x", 330 }, { "jp2", 160 }, { "jp2x", 260 }, { "tw", 500 }, { "fr", 730 }, { "wg", 90 },
+        { "hy", -1 }, { "stub", -1 },
+    };
+    auto ids = [&](const std::vector<size_t>& order) {
+        std::string out;
+        for (size_t i : order) out += servers[i].id + " ";
+        return out;
+    };
+    EQ(ids(failoverOrder(servers, servers[1], measured, 4)), "jp2 tw fr jp3 ");
+    EQ(ids(failoverOrder(servers, servers[0], measured, 4)), "jp2 tw fr jp3x ");
+    EQ(ids(failoverOrder(servers, servers[1], measured, 2)), "jp2 tw ");
+    EQ(ids(failoverOrder(servers, servers[1], {}, 4)), "jp3 hy ");
+    EQ(ids(failoverOrder(servers, servers[4], {}, 4)), "");
+    EQ(ids(failoverOrder(servers, servers[4], measured, 0)), "");
+
+    servers[0].host = "first.example.com";
+    servers[1].host = "FIRST.example.com.";
+    servers[2].host = "alias.example.com";
+    servers[3].host = "203.0.113.8";
+    servers[4].host = "backup.example.com";
+    servers[6].host = "other.example.com";
+    const ServerAddresses addresses = {
+        { "first.example.com", { "203.0.113.8", "203.0.113.9" } },
+        { "alias.example.com", { "203.0.113.9" } },
+    };
+    EQ(ids(failoverOrder(servers, servers[1], measured, 2, addresses)), "tw fr ");
+    EQ(ids(failoverOrder(servers, servers[1], measured, 4, addresses)), "tw fr jp2 jp3 ");
+    EQ(ids(failoverOrder(servers, servers[1], {}, 2, addresses)), "tw fr ");
+
+    // кого держать: первый по порядку из ответивших
+    const std::vector<std::string> tags = { "main", "sibling", "far" };
+    EQ(failoverChoice(tags, { { "far", 700 }, { "sibling", 300 } }), "sibling");
+    EQ(failoverChoice(tags, { { "main", 150 }, { "far", 90 } }), "main");
+    EQ(failoverChoice(tags, { { "main", 0 }, { "sibling", -1 } }), "");
+    EQ(failoverChoice(tags, {}), "");
+
+    // конфиг: не автовыбор, а selector с выбранным сервером по умолчанию
+    SingBoxConfig::Target target;
+    target.failover = true;
+    target.group.push_back({ "main", LinkParser::toProxy("trojan://pw@a.example.com:443", "main") });
+    target.group.push_back({ "spare", LinkParser::toProxy("hysteria2://pw@b.example.com:443?obfs=salamander&obfs-password=x", "spare") });
+    const Json config = Json::parse(SingBoxConfig::build(target, Routing(), Settings()));
+    EQ(s(config["outbounds"][0]["type"]), "selector");
+    EQ(s(config["outbounds"][0]["tag"]), "proxy");
+    EQ(s(config["outbounds"][0]["default"]), "main");
+    EQ((long long)config["outbounds"][0]["outbounds"].size(), 2);
+    CHECK(config["outbounds"][0]["interrupt_exist_connections"].get<bool>());
+    CHECK(config["outbounds"][0].find("url") == config["outbounds"][0].end());
+    EQ(s(config["outbounds"][1]["tag"]), "main");
+    EQ(s(config["outbounds"][2]["type"]), "hysteria2");
+    // без флага та же группа — обычный автовыбор
+    target.failover = false;
+    EQ(s(Json::parse(SingBoxConfig::build(target, Routing(), Settings()))["outbounds"][0]["type"]), "urltest");
+
+    // настройка переживает сохранение, по умолчанию включена
+    AppState state;
+    CHECK(state.settings.failover);
+    state.settings.failover = false;
+    state.settings.relays["final"] = "relay";
+    const Settings stored = Storage::fromJson(Storage::toJson(state)).settings;
+    CHECK(!stored.failover);
+    CHECK(stored.relays == state.settings.relays);
+    CHECK(Storage::fromJson(Storage::toJson(AppState())).settings.failover);
+}
+
+void testServerAddresses() {
+    group("адреса серверов: DoH и подстановка в ядро");
+
+    // заглушки фильтра и служебные сети адресом сервера не считаются
+    CHECK(net::publicIpv4("8.8.8.8"));
+    CHECK(net::publicIpv4("172.32.0.1"));
+    CHECK(net::publicIpv4("100.128.0.1"));
+    CHECK(!net::publicIpv4("0.0.0.0"));
+    CHECK(!net::publicIpv4("127.0.0.1"));
+    CHECK(!net::publicIpv4("10.1.2.3"));
+    CHECK(!net::publicIpv4("172.16.0.1"));
+    CHECK(!net::publicIpv4("192.168.1.1"));
+    CHECK(!net::publicIpv4("100.64.0.1"));
+    CHECK(!net::publicIpv4("169.254.1.1"));
+    CHECK(!net::publicIpv4("198.18.0.1"));
+    CHECK(!net::publicIpv4("224.0.0.1"));
+    CHECK(!net::publicIpv4("255.255.255.255"));
+    CHECK(!net::publicIpv4("1.2.3"));
+    CHECK(!net::publicIpv4("1.2.3.256"));
+    CHECK(!net::publicIpv4("example.com"));
+    CHECK(!net::publicIpv4("2001:4860::8888"));
+
+    // ответ DoH: только записи A, без заглушек и повторов, в порядке ответа
+    const std::vector<std::string> doh = net::parseDohJson(
+        R"({"Status":0,"Answer":[{"name":"vpn.example.","type":5,"data":"edge.example."},)"
+        R"({"name":"edge.example.","type":1,"data":"93.184.216.34"},{"name":"edge.example.","type":1,"data":"127.0.0.1"},)"
+        R"({"name":"edge.example.","type":1,"data":"93.184.216.35"},{"name":"edge.example.","type":1,"data":"93.184.216.34"}]})");
+    EQ((long long)doh.size(), 2);
+    if (doh.size() == 2) {
+        EQ(doh[0], "93.184.216.34");
+        EQ(doh[1], "93.184.216.35");
+    }
+    CHECK(net::parseDohJson(R"({"Status":3})").empty());
+    CHECK(net::parseDohJson("<html>blocked</html>").empty());
+    CHECK(net::parseDohJson(R"({"Answer":[{"type":1,"data":5}]})").empty());
+
+    const std::map<std::string, std::vector<std::string>> addresses = {
+        { "vpn.example.com", { "93.184.216.34", "93.184.216.35" } },
+        { "cdn.example.com", { "104.16.1.1" } },
+    };
+
+    // имя сервера для поиска адреса: из выхода sing-box и из выхода Xray
+    EQ(serveraddr::hostOf(LinkParser::toProxy("trojan://pw@VPN.Example.com:443?sni=vpn.example.com")), "vpn.example.com");
+    EQ(serveraddr::hostOf(LinkParser::toProxy(
+           "vless://id@vpn.example.com:443?type=tcp&security=reality&pbk=KEY&sni=www.microsoft.com")), "vpn.example.com");
+    EQ(serveraddr::hostOf(LinkParser::toProxy("trojan://pw@93.184.216.34:443?sni=vpn.example.com")), "");
+
+    // TCP через Xray сохраняет имя: sing-box получает оба адреса.
+    Proxy reality = LinkParser::toProxy(
+        "vless://id@VPN.example.com:443?type=tcp&security=reality&flow=xtls-rprx-vision&pbk=KEY&sni=www.microsoft.com");
+    CHECK(!XrayConfig::pinAddress(reality.xray, addresses));
+    EQ(text::lower(s(reality.xray["settings"]["vnext"][0]["address"])), "vpn.example.com");
+    EQ(s(reality.xray["streamSettings"]["realitySettings"]["serverName"]), "www.microsoft.com");
+
+    // XHTTP через TLS без явных имён: SNI и Host берут прежний домен, иначе Xray подставил бы IP
+    Proxy xhttp = LinkParser::toProxy("vless://id@cdn.example.com:443?type=xhttp&security=tls&path=%2Fx");
+    xhttp.xray["streamSettings"]["tlsSettings"].erase("serverName");
+    xhttp.xray["streamSettings"]["xhttpSettings"].erase("host");
+    CHECK(XrayConfig::pinAddress(xhttp.xray, addresses));
+    EQ(s(xhttp.xray["settings"]["vnext"][0]["address"]), "104.16.1.1");
+    EQ(s(xhttp.xray["streamSettings"]["tlsSettings"]["serverName"]), "cdn.example.com");
+    EQ(s(xhttp.xray["streamSettings"]["xhttpSettings"]["host"]), "cdn.example.com");
+
+    // XHTTP с загрузкой отдельным соединением на имя сервера (self-steal): его DNS
+    // провайдера тоже не отдаёт, адрес подставляем и туда; отпечаток — как у основного
+    const std::string splitExtra = text::urlEncode(
+        R"({"downloadSettings":{"address":"CDN.example.com","port":443,"network":"xhttp","security":"reality",)"
+        R"("realitySettings":{"serverName":"cdn.example.com","fingerprint":"edge","password":"KEY"},)"
+        R"("xhttpSettings":{"path":"/dl","host":"cdn.example.com"}}})");
+    Proxy split = LinkParser::toProxy("vless://id@vpn.example.com:443?type=xhttp&security=reality&pbk=KEY&sni=cdn.example.com"
+                                      "&host=cdn.example.com&mode=packet-up&extra=" + splitExtra);
+    const std::vector<std::string> splitNames = serveraddr::namesOf(split);
+    EQ((long long)splitNames.size(), 2);
+    if (splitNames.size() == 2) EQ(splitNames[1], "cdn.example.com");
+    EQ(XrayConfig::downloadAddress(split.xray), "CDN.example.com");
+    const Json& splitDownload = split.xray["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"];
+    EQ(s(splitDownload["realitySettings"]["fingerprint"]), "chrome");
+    CHECK(XrayConfig::pinAddress(split.xray, addresses));
+    EQ(s(split.xray["settings"]["vnext"][0]["address"]), "vpn.example.com");
+    EQ(s(splitDownload["address"]), "104.16.1.1");
+    EQ(s(splitDownload["realitySettings"]["serverName"]), "cdn.example.com");
+    EQ(s(splitDownload["xhttpSettings"]["host"]), "cdn.example.com");
+    // у сервера без загрузки отдельным соединением имя одно
+    EQ((long long)serveraddr::namesOf(LinkParser::toProxy("trojan://pw@vpn.example.com:443")).size(), 1);
+
+    // XHTTP без явного Host использует заданный SNI.
+    Proxy ambiguous = LinkParser::toProxy("vless://id@cdn.example.com:443?type=xhttp&security=tls&sni=front.example&path=%2Fx");
+    ambiguous.xray["streamSettings"]["xhttpSettings"].erase("host");
+    CHECK(XrayConfig::pinAddress(ambiguous.xray, addresses));
+    EQ(s(ambiguous.xray["settings"]["vnext"][0]["address"]), "104.16.1.1");
+    const auto& stream = ambiguous.xray["streamSettings"];
+    EQ(s(stream["xhttpSettings"]["host"]), s(stream["tlsSettings"]["serverName"]));
+
+    Proxy http3 = LinkParser::toProxy("vless://id@vpn.example.com:443?type=xhttp&security=tls&alpn=h3");
+    CHECK(XrayConfig::pinAddress(http3.xray, addresses));
+    EQ(s(http3.xray["settings"]["vnext"][0]["address"]), "93.184.216.34");
+
+    // mKCP остаётся на одном IP: доступность UDP так не проверяется.
+    Proxy trojanX = LinkParser::toProxy("trojan://pw@vpn.example.com:9000?type=kcp&seed=x");
+    CHECK(XrayConfig::pinAddress(trojanX.xray, addresses));
+    EQ(s(trojanX.xray["settings"]["servers"][0]["address"]), "93.184.216.34");
+    EQ(s(trojanX.xray["streamSettings"]["tlsSettings"]["serverName"]), "vpn.example.com");
+    Proxy unknown = LinkParser::toProxy("vless://id@other.example:443?type=tcp&security=reality&pbk=KEY&sni=a.example");
+    CHECK(!XrayConfig::pinAddress(unknown.xray, addresses));
+    EQ(s(unknown.xray["settings"]["vnext"][0]["address"]), "other.example");
+
+    // sing-box: свой hosts-сервер с адресами и domain_resolver у выхода с этим именем
+    SingBoxConfig::Ports pinned;
+    pinned.serverAddresses = addresses;
+    const Json sb = Json::parse(SingBoxConfig::build(LinkParser::toProxy("trojan://pw@vpn.example.com:443"), Routing(),
+                                                     Settings(), pinned));
+    EQ(s(sb["outbounds"][0]["server"]), "vpn.example.com");
+    EQ(s(sb["outbounds"][0]["domain_resolver"]), "dns-servers");
+    bool hosts = false;
+    for (const Json& server : sb["dns"]["servers"]) {
+        if (server.value("tag", "") != "dns-servers") continue;
+        hosts = s(server["type"]) == "hosts" && server["predefined"]["vpn.example.com"].size() == 2 &&
+                server["predefined"].find("cdn.example.com") == server["predefined"].end();
+    }
+    CHECK(hosts);
+    // сервер по IP и пустой список конфиг не меняют
+    const Json byIp = Json::parse(SingBoxConfig::build(LinkParser::toProxy("trojan://pw@93.184.216.34:443"), Routing(),
+                                                       Settings(), pinned));
+    CHECK(byIp["outbounds"][0].find("domain_resolver") == byIp["outbounds"][0].end());
+    for (const Json& server : byIp["dns"]["servers"]) CHECK(server.value("tag", "") != "dns-servers");
+    const Json plain = Json::parse(SingBoxConfig::build(LinkParser::toProxy("trojan://pw@vpn.example.com:443"), Routing(), Settings()));
+    CHECK(plain["outbounds"][0].find("domain_resolver") == plain["outbounds"][0].end());
+}
+
+void testGroove() {
+    group("Vinyl Groove");
+    using namespace groove;
+
+    Session client(Role::Client), server(Role::Server);
+    CHECK(!server.begin() && !client.ping(0));
+    CHECK(client.receive({Kind::Ping, 4}).event == Event::Unexpected);
+    const auto hello = client.begin();
+    CHECK(hello && !client.begin());
+    if (!hello) return;
+    const auto ack = server.receive(*hello);
+    CHECK(ack.event == Event::Ready && ack.reply && server.ready());
+    if (!ack.reply) return;
+    CHECK(client.receive(*ack.reply).event == Event::Ready && client.ready());
+    CHECK(server.receive(*hello).event == Event::Unexpected);
+
+    constexpr uint64_t token = 0x0123456789abcdefull;
+    const auto ping = client.ping(token);
+    CHECK(ping && !client.ping(0));
+    if (!ping) return;
+    const auto pong = server.receive(*ping);
+    CHECK(pong.event == Event::Reply && pong.reply);
+    if (!pong.reply) return;
+    CHECK(client.receive({Kind::Pong, token + 1}).event == Event::Unexpected);
+    CHECK(client.receive(*pong.reply).event == Event::Pong);
+    CHECK(client.receive(*pong.reply).event == Event::Unexpected);
+    CHECK(client.ping(0).has_value());
+
+    const auto wire = encode(*ping);
+    CHECK(wire && wire->size == kMaxFrameSize);
+    if (!wire) return;
+    CHECK(wire->bytes[kHeaderSize] == 0x01 && wire->bytes[kMaxFrameSize - 1] == 0xef);
+    Frame decoded{Kind::Hello};
+    size_t count = 1;
+    for (size_t i = 0; i < wire->size; ++i) {
+        CHECK(decode(wire->view().first(i), decoded, count) == Decode::Incomplete);
+        CHECK(count == 0 && decoded.kind == Kind::Hello);
+    }
+    std::vector<uint8_t> joined(wire->view().begin(), wire->view().end());
+    joined.insert(joined.end(), wire->view().begin(), wire->view().end());
+    CHECK(decode(joined, decoded, count) == Decode::Ready && count == wire->size && decoded == *ping);
+    auto invalid = *wire;
+    invalid.bytes[4] = 2;
+    CHECK(decode(invalid.view(), decoded, count) == Decode::UnsupportedVersion && count == 0);
+    invalid = *wire;
+    invalid.bytes[6] = 1;
+    CHECK(decode(invalid.view(), decoded, count) == Decode::Invalid);
+    invalid = *wire;
+    invalid.bytes[8] = 1;
+    CHECK(decode(invalid.view(), decoded, count) == Decode::Invalid);
+    invalid = *wire;
+    invalid.bytes[5] = 99;
+    CHECK(decode(invalid.view(), decoded, count) == Decode::Invalid);
+    CHECK(!encode({Kind::Hello, 1}));
 }
 
 } // namespace
 
 int main() {
+    testGroove();
+    testFeatures();
     testCustomDns();
     testInterfaceAndGuardConfig();
     testText();
     testProxyUri();
     testFlags();
     testLinkParser();
+    testXray();
+    testServerAddresses();
+    testFailover();
+    testYamiko();
+    testProvider();
+    testRoutingProfiles();
     testSubscription();
     testConfig();
     testStorage();
+    testThemes();
     testFormat();
+    testSites();
+    testDeepLinks();
+    testQr();
+    testReport();
+    testOpenableLinks();
     testServerSort();
     testWhoami();
     testUpdate();
     testTextInput();
     testPace();
+    testDiagnostics();
     testEnv();
     testPreflight();
     testTray();

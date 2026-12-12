@@ -89,38 +89,22 @@ void surface(Painter& p, D2D1_RECT_F r, float radius, const D2D1_COLOR_F& top, c
 void card(Ui& ui, D2D1_RECT_F r) {
     Painter& p = *ui.p;
     const float radius = p.dp(kCardRadius);
-    surface(p, r, radius, theme::surfaceTop, theme::surface, theme::stroke(), 0.f, 0.f);
+    p.round(r, radius, theme::surface);
+    p.roundBorder(r, radius, theme::stroke());
 }
 
 void cardButton(Ui& ui, D2D1_RECT_F r, int id, bool selected) {
     Painter& p = *ui.p;
     const float radius = p.dp(kRowRadius);
     const float hover = ui.hoverAmount(id);
-    const bool hot = ui.isHot(id);
-    const bool down = ui.isPressed(id);
-    const D2D1_RECT_F clickable = r;
-    // Под мышкой строка приподнимается на пиксель, а нажатая уходит вглубь. Зона клика
-    // при этом не двигается, иначе у края строки подсветка начинала моргать.
-    if (down) r = inset(r, p.dp(1.f), p.dp(1.f));
-    else r = D2D1::RectF(r.left, r.top - p.dp(1.f) * hover, r.right, r.bottom - p.dp(1.f) * hover);
-
-    if (selected) {
-        p.roundGradient(r, radius, alpha(theme::accent, .09f + hover * .06f),
-                        alpha(theme::accentDeep, 0.06f), Grad::Horizontal);
-        p.roundBorder(r, radius, alpha(theme::accent, .28f));
-        // засечка слева: сразу видно какая строка выбрана, даже если смотреть краем глаза
-        const float barTop = r.top + p.dp(14.f);
-        const float barBottom = r.bottom - p.dp(14.f);
-        p.roundGradient(D2D1::RectF(r.left + p.dp(1.f), barTop, r.left + p.dp(4.f), barBottom),
-                        p.dp(2.f), theme::accentBright, theme::accent, Grad::Vertical);
-    } else {
-        D2D1_COLOR_F top = mix(theme::surfaceTop, theme::surfaceHover, hover * .65f);
-        D2D1_COLOR_F bottom = mix(theme::surface, theme::surfaceHigh, hover * .55f);
-        surface(p, r, radius, top, bottom,
-                hot ? theme::strokeStrong() : theme::sheen(),
-                0.f, 0.f);
+    const auto box = ui.isPressed(id) ? inset(r, p.dp(1.f), p.dp(1.f)) : r;
+    p.round(box, radius, mix(theme::surface, theme::surfaceHover, (selected ? .48f : .28f) + hover * .24f));
+    p.roundBorder(box, radius, selected ? alpha(theme::accent, .36f) : theme::stroke());
+    if (selected && box.bottom - box.top > p.dp(24.f)) {
+        p.round(D2D1::RectF(box.left + p.dp(1.f), box.top + p.dp(8.f), box.left + p.dp(4.f), box.bottom - p.dp(8.f)),
+                p.dp(1.5f), theme::accent);
     }
-    ui.zone(clickable, id);
+    ui.zone(r, id);
 }
 
 void screenHeader(Ui& ui, D2D1_RECT_F r, const std::wstring& title, const std::wstring& subtitle) {
@@ -149,9 +133,9 @@ bool circleButton(Ui& ui, D2D1_POINT_2F center, float radius, const wchar_t* ico
 
     D2D1_RECT_F box = D2D1::RectF(center.x - rr, center.y - rr, center.x + rr, center.y + rr);
     if (bright) {
-        p.circleGradient(center, rr, mix(background, D2D1::ColorF(0xFFFFFF), hot ? 0.22f : 0.10f),
+        p.circleGradient(center, rr, mix(background, theme::light, hot ? 0.22f : 0.10f),
                          mix(background, theme::accentDeep, 0.45f));
-        p.ring(center, rr - 0.5f, alpha(D2D1::ColorF(0xFFFFFF), hot ? 0.34f : 0.20f));
+        p.ring(center, rr - 0.5f, alpha(theme::light, hot ? 0.34f : 0.20f));
     } else {
         p.circleGradient(center, rr, hot ? theme::surfaceHover : theme::surfaceHigh,
                          hot ? theme::surfaceHigh : theme::surface);
@@ -170,8 +154,7 @@ namespace {
 const float kIconBox = 20.f;
 const float kIconGap = 10.f;
 
-// Отступ от края до содержимого. У кнопки-таблетки края скруглены на половину высоты,
-// и прижимать текст к ним нельзя — он полезет на дугу.
+// Одинаковый отступ при замере и рисовании кнопки.
 float sidePad(Painter& p, float height) {
     return (std::max)(p.dp(14.f), height * .36f);
 }
@@ -199,59 +182,31 @@ void buttonContent(Painter& p, D2D1_RECT_F r, const std::wstring& text, const wc
            color, Align::Left, VAlign::Middle);
 }
 
-// Скругление кнопки. Постоянный радиус тут не годится: он был подобран под высокие
-// кнопки, и на низких дуги по углам съедали больше, чем есть высоты, — выходил кривой
-// овал вместо таблетки. Узкую кнопку вдобавок нельзя скруглять шире её самой.
-float pillRadius(D2D1_RECT_F r) {
-    return (std::min)((r.bottom - r.top) * .5f, (r.right - r.left) * .5f);
-}
-
 } // namespace
 
 float buttonWidth(Painter& p, const std::wstring& text, const wchar_t* icon, float height) {
     float content = p.measure(text, Font::LabelLarge, 100000.f).width;
     if (icon != nullptr) content += p.dp(kIconBox) + p.dp(kIconGap);
-    return content + sidePad(p, height) * 2.f;
+    // Пара точек запаса: ширина замера дробная, и впритык DirectWrite ставил многоточие.
+    return content + sidePad(p, height) * 2.f + p.dp(2.f);
 }
 
 void primaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon, int id, bool enabled) {
     Painter& p = *ui.p;
-    const float radius = pillRadius(r);
-    const float hover = ui.hoverAmount(id);
-    const bool down = ui.isPressed(id);
-    const auto box = down ? inset(r, p.dp(1.f), p.dp(1.f)) : r;
-    if (!enabled) {
-        p.round(box, radius, theme::surfaceHigh);
-        buttonContent(p, box, text, icon, theme::textMuted);
-        return;
-    }
-    p.shadow(box, radius, p.dp(10.f), .18f + hover * .1f, p.dp(3.f));
-    p.roundGradient(box, radius, mix(theme::primary, theme::onPrimary, hover * .08f),
-                    theme::accentDeep, Grad::Diagonal);
-    p.roundBorder(box, radius, D2D1::ColorF(0xFFFFFF, .25f));
-    buttonContent(p, box, text, icon, theme::onPrimary);
-    ui.zone(r, id);
+    const auto box = ui.isPressed(id) ? inset(r, p.dp(1.f), p.dp(1.f)) : r;
+    const float hover = enabled ? ui.hoverAmount(id) : 0.f;
+    p.round(box, p.dp(8.f), enabled ? mix(theme::primary, theme::onPrimary, hover * .09f) : theme::surfaceHigh);
+    buttonContent(p, box, text, icon, enabled ? theme::onPrimary : theme::textMuted);
+    if (enabled) ui.zone(r, id);
 }
 
 void secondaryButton(Ui& ui, D2D1_RECT_F r, const std::wstring& text, const wchar_t* icon, int id) {
     Painter& p = *ui.p;
-    const float radius = pillRadius(r);
-    const bool hot = ui.isHot(id);
-    const bool down = ui.isPressed(id);
-    D2D1_RECT_F box = down ? inset(r, p.dp(1.f), p.dp(1.f)) : r;
-
-    if (hot) p.shadow(box, radius, p.dp(14.f), 0.34f, p.dp(3.f));
-    if (down) {
-        p.roundGradient(box, radius, alpha(theme::accent, 0.26f), alpha(theme::accent, 0.14f), Grad::Vertical);
-    } else if (hot) {
-        p.roundGradient(box, radius, alpha(theme::accent, 0.20f), alpha(theme::accentDeep, 0.08f), Grad::Vertical);
-    } else {
-        p.roundGradient(box, radius, theme::surfaceHigh, theme::surface, Grad::Vertical);
-    }
-    p.roundBorderGradient(box, radius,
-                          hot ? alpha(theme::accentBright, 0.50f) : theme::sheen(),
-                          hot ? alpha(theme::accent, 0.16f) : alpha(theme::sheen(), 0.02f), 1.f, Grad::Vertical);
-    buttonContent(p, box, text, icon, hot ? theme::text : theme::textSecond);
+    const auto box = ui.isPressed(id) ? inset(r, p.dp(1.f), p.dp(1.f)) : r;
+    const float hover = ui.hoverAmount(id);
+    p.round(box, p.dp(8.f), mix(theme::surface, theme::surfaceHover, hover));
+    p.roundBorder(box, p.dp(8.f), ui.isHot(id) ? theme::strokeStrong() : theme::stroke());
+    buttonContent(p, box, text, icon, ui.isHot(id) ? theme::text : theme::textSecond);
     ui.zone(r, id);
 }
 
@@ -282,8 +237,8 @@ void flagAvatar(Ui& ui, D2D1_POINT_2F center, float radius, const std::string& f
         // тень под флагом и рамка сверху: иначе белые полосы сливаются с карточкой
         p.shadow(box, p.dp(3.f), p.dp(5.f), 0.45f, p.dp(2.f));
         flags::draw(p, box, code);
-        p.roundBorderGradient(box, p.dp(3.f), alpha(D2D1::ColorF(0xFFFFFF), 0.38f),
-                              alpha(D2D1::ColorF(0x000000), 0.28f), 1.f, Grad::Vertical);
+        p.roundBorderGradient(box, p.dp(3.f), alpha(theme::light, 0.38f),
+                              alpha(theme::shade, 0.28f), 1.f, Grad::Vertical);
         return;
     }
 
@@ -310,10 +265,12 @@ void pingLook(int ms, std::wstring& text, D2D1_COLOR_F& color) {
     } else if (ms < 0) {
         text = L"нет ответа";
         color = theme::danger;
-    } else if (ms < 150) {
+    // Пороги под настоящую задержку через сервер: в неё входит рукопожатие с сервером
+    // и запрос до сайта-пробника, поэтому числа больше, чем у пинга до порта.
+    } else if (ms < 400) {
         text = std::to_wstring(ms) + L" мс";
         color = theme::success;
-    } else if (ms < 400) {
+    } else if (ms < 1000) {
         text = std::to_wstring(ms) + L" мс";
         color = theme::warning;
     } else {
@@ -391,10 +348,10 @@ void checkCircle(Ui& ui, D2D1_POINT_2F center, bool checked) {
     if (checked) {
         p.glow(center, radius * 2.6f, theme::accent, 0.26f);
         p.circleGradient(center, radius, theme::primary, theme::accentDeep);
-        p.ring(center, radius - 0.5f, alpha(D2D1::ColorF(0xFFFFFF), 0.30f));
+        p.ring(center, radius - 0.5f, alpha(theme::light, 0.30f));
         p.text(glyph::check, Font::Icon,
                D2D1::RectF(center.x - radius, center.y - radius, center.x + radius, center.y + radius),
-               D2D1::ColorF(D2D1::ColorF::White), Align::Center, VAlign::Middle);
+               theme::onPrimary, Align::Center, VAlign::Middle);
     } else {
         p.ring(center, radius - 0.75f, theme::strokeStrong(), 1.5f);
     }
@@ -453,13 +410,7 @@ float widthOf(Painter& p, const std::wstring& value, size_t count) {
 
 size_t caretAt(Painter& p, D2D1_RECT_F r, const std::wstring& value, float scrollX, float x) {
     const float left = r.left + p.dp(16.f) - scrollX;
-    // идем по символам и берем тот, к чьей середине ткнули ближе
-    for (size_t i = 0; i < value.size(); i++) {
-        const float a = left + widthOf(p, value, i);
-        const float b = left + widthOf(p, value, i + 1);
-        if (x < (a + b) / 2.f) return i;
-    }
-    return value.size();
+    return p.textPosition(value, Font::BodyLarge, x - left);
 }
 
 void field(Ui& ui, D2D1_RECT_F r, const std::wstring& placeholder, const std::wstring& value,
@@ -529,7 +480,7 @@ void scrollbar(Ui& ui, D2D1_RECT_F area, float contentHeight, float scroll) {
     const float x = area.right - trackWidth - p.dp(1.f);
     // бледная дорожка на весь ход: сразу понятно, сколько списка осталось
     p.round(D2D1::RectF(x, area.top + p.dp(4.f), x + trackWidth, area.bottom - p.dp(4.f)),
-            trackWidth / 2, D2D1::ColorF(0xFFFFFF, 0.04f));
+            trackWidth / 2, alpha(theme::light, 0.04f));
 
     float thumbHeight = viewHeight * (viewHeight / contentHeight);
     if (thumbHeight < p.dp(44.f)) thumbHeight = p.dp(44.f);

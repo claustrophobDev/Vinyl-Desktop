@@ -58,6 +58,63 @@ int freePort(int first, int count) {
     return 0;
 }
 
+std::vector<int> freePorts(int first, int span, size_t wanted) {
+    ensureWinsock();
+    std::vector<int> out;
+    // Занятые сокеты держим до конца подбора: иначе один и тот же порт достался бы дважды.
+    std::vector<SOCKET> held;
+    for (int i = 0; i < span && out.size() < wanted; i++) {
+        const int port = first + i;
+        if (port < 1 || port > 65535) break;
+        sockaddr_in address = {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons((unsigned short)port);
+        SOCKET tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        const bool ok = tcp != INVALID_SOCKET && udp != INVALID_SOCKET &&
+            bind(tcp, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+            bind(udp, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+        if (tcp != INVALID_SOCKET) held.push_back(tcp);
+        if (udp != INVALID_SOCKET) held.push_back(udp);
+        if (ok) out.push_back(port);
+    }
+    for (SOCKET s : held) closesocket(s);
+    if (out.size() < wanted) out.clear();
+    return out;
+}
+
+bool listening(int port) {
+    ensureWinsock();
+    SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET) return false;
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons((unsigned short)port);
+    // Отказ на закрытый порт винда повторяет почти две секунды даже на loopback,
+    // поэтому соединяемся без блокировки и ждём недолго.
+    u_long nonBlocking = 1;
+    ioctlsocket(probe, FIONBIO, &nonBlocking);
+    bool ok = connect(probe, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set writable;
+        FD_ZERO(&writable);
+        FD_SET(probe, &writable);
+        fd_set failed;
+        FD_ZERO(&failed);
+        FD_SET(probe, &failed);
+        timeval wait = { 0, 200 * 1000 };
+        if (select(0, nullptr, &writable, &failed, &wait) > 0 && FD_ISSET(probe, &writable)) {
+            int error = 0;
+            int size = sizeof(error);
+            ok = getsockopt(probe, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) == 0 && error == 0;
+        }
+    }
+    closesocket(probe);
+    return ok;
+}
+
 bool hasGlobalIpv6() {
     const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
                         GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;

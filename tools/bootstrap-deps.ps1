@@ -69,6 +69,34 @@ if (-not (Test-Path -LiteralPath (Join-Path $coreDirectory 'sing-box.exe') -Path
     Expand-Archive -LiteralPath $archive -DestinationPath $Deps
 }
 
+# Xray рядом с sing-box: для серверов REALITY, XHTTP, mKCP и VLESS Encryption. REALITY с
+# Xray-core 26.9.8+ на сервере проходит только у клиента с гибридным ключом X25519MLKEM768,
+# который sing-box вырезает, поэтому версия свежая: v26.10.21 (21.10.2026, она же закрывает
+# слабые корневые сертификаты из 26.10.10 и 26.10.17).
+# Суммы — SHA2-256 из официальных .dgst релиза XTLS/Xray-core v26.10.21.
+$xrayVersion = '26.10.21'
+$xrayAsset = if ($Architecture -eq 'arm64') { 'Xray-windows-arm64-v8a.zip' } else { 'Xray-windows-64.zip' }
+$xrayHash = if ($Architecture -eq 'arm64') {
+    'bb44af3380c9975f951ce7645c04d56ab600040e68f23974a2806e08e0a3f872'
+} else {
+    'fc58c39ee2f2717b4c54d28d374362389e5319b20ae44aea76ea45a5243ec827'
+}
+$xrayDirectory = Join-Path $Deps "xray-$xrayVersion-windows-$coreArchitecture"
+if (-not (Test-Path -LiteralPath (Join-Path $xrayDirectory 'xray.exe') -PathType Leaf)) {
+    if (Test-Path -LiteralPath $xrayDirectory) {
+        throw "Неполный каталог $xrayDirectory. Используйте отдельный -Deps, чтобы не перезаписать существующие файлы."
+    }
+    $archive = Join-Path $cache "xray-$xrayVersion-$xrayAsset"
+    Get-VerifiedFile "https://github.com/XTLS/Xray-core/releases/download/v$xrayVersion/$xrayAsset" $archive $xrayHash
+    $extracted = Join-Path $cache ('xray-' + [Guid]::NewGuid().ToString('N'))
+    Expand-Archive -LiteralPath $archive -DestinationPath $extracted
+    # Берём только сам exe и лицензию: geoip/geosite Xray не нужны, маршрутизирует sing-box.
+    New-Item -ItemType Directory -Path $xrayDirectory -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $extracted 'xray.exe') -Destination $xrayDirectory
+    Copy-Item -LiteralPath (Join-Path $extracted 'LICENSE') -Destination (Join-Path $xrayDirectory 'LICENSE')
+    Remove-Item -LiteralPath $extracted -Recurse -Force
+}
+
 $driver = Join-Path $Deps "wintun\bin\$coreArchitecture\wintun.dll"
 $driverLicense = Join-Path $Deps 'wintun\LICENSE.txt'
 if (-not (Test-Path -LiteralPath $driver -PathType Leaf) -or

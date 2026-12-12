@@ -8,7 +8,9 @@ param(
     [string]$Root = '',
     [string]$Version = '',
     [Parameter(Mandatory = $true)][string]$Sums,
-    [Parameter(Mandatory = $true)][string]$Out
+    [Parameter(Mandatory = $true)][string]$Out,
+    # Сборка без подписи (нет сертификата под рукой): так и пишем, а не обещаем подпись.
+    [switch]$Unsigned
 )
 $ErrorActionPreference = 'Stop'
 # в продвинутом скрипте PowerShell 5.1 не даёт $PSScriptRoot в значениях по умолчанию
@@ -94,9 +96,15 @@ foreach ($p in $tail) { [void]$text.AppendLine($p).AppendLine() }
 if ($hasArm) { [void]$text.AppendLine("| ARM64 | ``$arm`` |") }
 [void]$text.AppendLine()
 if (-not $hasArm) { [void]$text.AppendLine('Сборки под ARM64 в этом выпуске нет.').AppendLine() }
-[void]$text.AppendLine('Распакуйте всю папку, не только exe: рядом лежат ядро, драйвер и списки, без них')
-[void]$text.AppendLine('программа не подключится. При обновлении перенесите в новую папку свою `data` — там')
-[void]$text.AppendLine('серверы и настройки.').AppendLine()
+[void]$text.AppendLine('С версии 1.12 Vinyl обновляется сам: кнопка «Обновить» в настройках скачает архив,')
+if ($Unsigned) {
+    [void]$text.AppendLine('сверит его сумму с опубликованной и перезапустит программу. Серверы и настройки останутся на месте.').AppendLine()
+} else {
+    [void]$text.AppendLine('сверит его сумму и подпись и перезапустит программу. Серверы и настройки останутся на месте.').AppendLine()
+}
+[void]$text.AppendLine('Вручную: распакуйте всю папку, не только exe — рядом лежат ядро, драйвер и списки, без них')
+[void]$text.AppendLine('программа не подключится. При обновлении с 1.11 и раньше перенесите в новую папку свою')
+[void]$text.AppendLine('`data` — там серверы и настройки.').AppendLine()
 
 [void]$text.AppendLine('## Проверить').AppendLine()
 [void]$text.AppendLine('```')
@@ -105,9 +113,14 @@ foreach ($name in @($main, $arm)) { if ($known.ContainsKey($name)) { [void]$text
 [void]$text.AppendLine('```powershell')
 [void]$text.AppendLine("Get-FileHash -Algorithm SHA256 .\$main")
 [void]$text.AppendLine('```').AppendLine()
-[void]$text.AppendLine('Те же суммы лежат в `SHA256SUMS.txt` рядом с архивом. `vinyl.exe` и `uninstall.exe`')
-[void]$text.AppendLine('подписаны самоподписанным сертификатом: Windows его не знает, и SmartScreen при первом')
-[void]$text.AppendLine('запуске предупредит. Сверяйте хеш, он надёжнее.').AppendLine()
+if ($Unsigned) {
+    [void]$text.AppendLine('Те же суммы лежат в `SHA256SUMS.txt` рядом с архивом. `vinyl.exe` и `uninstall.exe`')
+    [void]$text.AppendLine('в этом выпуске без подписи, и SmartScreen при первом запуске предупредит. Сверяйте хеш.').AppendLine()
+} else {
+    [void]$text.AppendLine('Те же суммы лежат в `SHA256SUMS.txt` рядом с архивом. `vinyl.exe` и `uninstall.exe`')
+    [void]$text.AppendLine('подписаны самоподписанным сертификатом: Windows его не знает, и SmartScreen при первом')
+    [void]$text.AppendLine('запуске предупредит. Сверяйте хеш, он надёжнее.').AppendLine()
+}
 [void]$text.AppendLine('Файлы «Source code» GitHub прикладывает сам — это не исходники программы, там только')
 [void]$text.AppendLine('содержимое страницы загрузок.')
 

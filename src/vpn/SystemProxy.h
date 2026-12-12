@@ -2,7 +2,8 @@
 
 #include <string>
 
-// Vinyl управляет системным прокси и сохраняет изменения, сделанные вне приложения.
+// Настройками Windows владеет Vinyl. Ядро только слушает localhost: иначе при
+// закрытии оно выключает даже чужой прокси, назначенный пользователем позднее.
 namespace sysproxy {
 
 struct Session {
@@ -24,6 +25,8 @@ struct Saved {
     bool activated = false;  // Vinyl включил этот адрес после готовности ядра
 };
 
+// Что делать с системными настройками. Решение отделено от реестра нарочно:
+// проверять его на живой машине — это ронять человеку интернет ради теста.
 struct Plan {
     enum class Action { Leave, Restore, Clear } action = Action::Leave;
     std::wstring server;
@@ -31,13 +34,15 @@ struct Plan {
     bool enabled = false;
 };
 
+// nowServer — что прописано в системе прямо сейчас, saved — что мы запомнили до запуска
 Plan plan(bool nowEnabled, const std::wstring& nowServer, const Saved& saved,
           int ownedPort = 0);
 
 // адрес принадлежит нашему ядру (порт мог сдвинуться, если основной был занят)
 bool ours(const std::wstring& server, int ownedPort = 0);
 
-// Включаем прокси после готовности ядра, если системный адрес остался прежним.
+// Снимок до запуска ещё не разрешает менять Windows. Включение — только после
+// подтверждения готовности ядра, если пользователь за это время не сменил прокси.
 Session begin(int ownedPort);
 bool activate(const Session& session);
 bool restore(const Session& session = {});

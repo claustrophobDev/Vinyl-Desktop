@@ -2,7 +2,7 @@
 
 #include <windows.h>
 #include <array>
-#include <charconv>
+#include <limits>
 
 #include "app/Log.h"
 #include "core/Json.h"
@@ -12,7 +12,7 @@
 namespace update {
 namespace {
 
-bool parseVersion(const std::string& source, std::array<unsigned, 3>& out, bool requirePatch = false) {
+bool parts(const std::string& source, std::array<unsigned, 3>& out, bool requirePatch = false) {
     std::string clean = text::trim(source);
     if (!clean.empty() && (clean.front() == 'v' || clean.front() == 'V')) clean.erase(clean.begin());
     const auto pieces = text::split(clean, '.');
@@ -21,54 +21,92 @@ bool parseVersion(const std::string& source, std::array<unsigned, 3>& out, bool 
     for (size_t i = 0; i < pieces.size(); ++i) {
         const auto& piece = pieces[i];
         if (piece.empty() || (piece.size() > 1 && piece.front() == '0')) return false;
-        const char* end = piece.data() + piece.size();
-        const auto result = std::from_chars(piece.data(), end, out[i]);
-        if (result.ec != std::errc{} || result.ptr != end) return false;
+        unsigned value = 0;
+        for (char c : piece) {
+            if (c < '0' || c > '9') return false;
+            const unsigned digit = static_cast<unsigned>(c - '0');
+            if (value > (std::numeric_limits<unsigned>::max() - digit) / 10) return false;
+            value = value * 10 + digit;
+        }
+        out[i] = value;
     }
     return true;
 }
 
 } // namespace
 
+std::string releaseNotes(const std::string& markdown) {
+    // Описание выпуска собирает release-notes.ps1: анонс, список изменений, потом таблица
+    // хешей. Человеку в окне нужны первые два, без решёток, звёздочек и ссылок.
+    std::string out;
+    for (std::string line : text::split(text::sanitizeUtf8(markdown), '\n')) {
+        line = text::trim(line);
+        if (line.find("SHA256") != std::string::npos || line.find("sha256") != std::string::npos ||
+            text::startsWith(line, "|") || text::startsWith(line, "```")) break;
+        const bool heading = text::startsWith(line, "#");
+        while (!line.empty() && (line.front() == '#' || line.front() == '>')) line.erase(line.begin());
+        line = text::trim(line);
+        // дальше в описании инструкции по скачиванию: в окне программы они ни к чему
+        if (heading && (line == "Скачать" || line == "Проверить")) break;
+        if (heading && line == "Что изменилось") continue;
+        if (text::startsWith(line, "- ") || text::startsWith(line, "* ")) line = "• " + line.substr(2);
+        std::string clean;
+        for (char c : line) if (c != '*' && c != '`' && c != '_') clean.push_back(c);
+        if (clean.empty() && (out.empty() || out.back() == '\n')) continue;
+        out += clean + "\n";
+        if (out.size() > 1200) {
+            out = text::sanitizeUtf8(out.substr(0, 1200)) + "…";
+            break;
+        }
+    }
+    return text::trim(out);
+}
+
 bool isNewer(const std::string& candidate, const std::string& current) {
     std::array<unsigned, 3> left{}, right{};
-    return parseVersion(candidate, left) && parseVersion(current, right) && left > right;
+    return parts(candidate, left) && parts(current, right) && left > right;
 }
 
 Info parseRelease(const std::string& body, const std::string& currentVersion, Architecture architecture) {
-    const Json root = Json::parse(body, nullptr, false);
-    if (!root.is_object()) return {};
-    for (const char* key : {"draft", "prerelease"}) {
-        const auto flag = root.find(key);
-        if (flag == root.end() || !flag->is_boolean() || flag->get<bool>()) return {};
-    }
-
-    const auto tagField = root.find("tag_name");
-    const auto assets = root.find("assets");
-    if (tagField == root.end() || !tagField->is_string()) return {};
-    if (assets == root.end() || !assets->is_array()) return {};
-
-    const auto& tag = tagField->get_ref<const std::string&>();
-    std::array<unsigned, 3> candidate{}, current{};
-    if (tag != text::trim(tag) || !parseVersion(tag, candidate, true) ||
-        !parseVersion(currentVersion, current) || candidate <= current) return {};
-
-    const std::string version = std::to_string(candidate[0]) + "." +
-                                std::to_string(candidate[1]) + "." + std::to_string(candidate[2]);
-    const std::string archive = "Vinyl-" + version + (architecture == Architecture::Arm64 ? "-arm64.zip" : ".zip");
-    const std::string release = "https://github.com/" + std::string(kRepository) + "/releases/";
-    const std::string expected = release + "download/" + tag + "/" + archive;
-    for (const auto& asset : *assets) {
-        if (!asset.is_object()) continue;
-        const auto name = asset.find("name");
-        const auto url = asset.find("browser_download_url");
-        const auto state = asset.find("state");
-        const auto size = asset.find("size");
-        if (name == asset.end() || *name != archive) continue;
-        if (url == asset.end() || *url != expected) continue;
-        if (state == asset.end() || *state != "uploaded") continue;
-        if (size == asset.end() || !size->is_number_integer() || size->get<int64_t>() <= 0) continue;
-        return {true, version, release + "tag/" + tag};
+    try {
+        const Json root = Json::parse(body);
+        if (!root.is_object() || !root.contains("draft") || !root["draft"].is_boolean() ||
+            root["draft"].get<bool>() || !root.contains("prerelease") ||
+            !root["prerelease"].is_boolean() || root["prerelease"].get<bool>() ||
+            !root.contains("tag_name") || !root["tag_name"].is_string()) return {};
+        const std::string tag = root["tag_name"].get<std::string>();
+        std::array<unsigned, 3> numbers{};
+        if (tag != text::trim(tag) || !parts(tag, numbers, true) || !isNewer(tag, currentVersion)) return {};
+        const std::string version = std::to_string(numbers[0]) + "." + std::to_string(numbers[1]) + "." + std::to_string(numbers[2]);
+        const std::string archive = "Vinyl-" + version + (architecture == Architecture::Arm64 ? "-arm64.zip" : ".zip");
+        const std::string release = "https://github.com/" + std::string(kRepository) + "/releases/";
+        const std::string expected = release + "download/" + tag + "/" + archive;
+        if (!root.contains("assets") || !root["assets"].is_array()) return {};
+        const std::string sumsExpected = release + "download/" + tag + "/SHA256SUMS.txt";
+        auto uploaded = [](const Json& asset, const std::string& name, const std::string& url) {
+            return asset.is_object() && asset.contains("name") && asset["name"].is_string() &&
+                   asset["name"].get<std::string>() == name && asset.contains("browser_download_url") &&
+                   asset["browser_download_url"].is_string() && asset["browser_download_url"].get<std::string>() == url &&
+                   asset.contains("state") && asset["state"].is_string() && asset["state"].get<std::string>() == "uploaded" &&
+                   asset.contains("size") && asset["size"].is_number_integer() && asset["size"].get<int64_t>() > 0;
+        };
+        Info out;
+        for (const auto& asset : root["assets"]) {
+            if (uploaded(asset, archive, expected)) {
+                out.found = true;
+                out.archiveSize = asset["size"].get<int64_t>();
+            }
+            if (uploaded(asset, "SHA256SUMS.txt", sumsExpected)) out.sumsUrl = sumsExpected;
+        }
+        if (!out.found) return {};
+        out.version = version;
+        out.url = release + "tag/" + tag;
+        out.archiveName = archive;
+        out.archiveUrl = expected;
+        if (root.contains("body") && root["body"].is_string()) out.notes = releaseNotes(root["body"].get<std::string>());
+        return out;
+    } catch (const std::exception&) {
+        // Неполный или неожиданный ответ не должен превращаться в предложение обновиться.
     }
     return {};
 }

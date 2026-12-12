@@ -3,14 +3,22 @@
 #include <atomic>
 #include <string>
 
-// Спрашиваем у гитхаба, не вышла ли версия новее. Программа портативная, сама себя
-// не обновляет: наше дело сказать человеку и открыть страницу релиза.
+// Спрашиваем у гитхаба, не вышла ли версия новее. Сама установка — в app/Updater:
+// здесь только разбор ответа и адреса файлов выпуска.
 namespace update {
 
 struct Info {
     bool found = false;     // проверка прошла и там действительно версия новее нашей
     std::string version;    // 2.3.0
-    std::string url;        // куда отправить человека скачивать
+    std::string url;        // страница выпуска, если ставить руками
+    // Архив под эту Windows и файл с контрольными суммами того же выпуска.
+    // Адреса собраны из проверенного тега, а не взяты из ответа как есть.
+    std::string archiveName;
+    std::string archiveUrl;
+    long long archiveSize = 0;
+    std::string sumsUrl;    // пусто, если в выпуске нет SHA256SUMS.txt — тогда только вручную
+    // "Что нового": текст выпуска, обрезанный и без разметки
+    std::string notes;
 };
 
 enum class Architecture { X64, Arm64 };
@@ -26,5 +34,8 @@ Info check(const std::string& currentVersion, const std::atomic<bool>* cancel = 
 
 // сравнение по числам, а не по строкам: 2.10.0 новее чем 2.9.3
 bool isNewer(const std::string& candidate, const std::string& current);
+
+// Текст выпуска для окна "что нового": без разметки и таблицы хешей.
+std::string releaseNotes(const std::string& markdown);
 
 } // namespace update

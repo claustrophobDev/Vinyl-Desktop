@@ -13,6 +13,7 @@
 #include "data/Models.h"
 #include "vpn/SystemProxy.h"
 #include "vpn/TrafficGuard.h"
+#include "vpn/XraySidecar.h"
 
 enum class VpnState { Stopped, Starting, Running, Stopping, Error };
 
@@ -31,7 +32,9 @@ public:
 
     // Первый сервер — основной. Если их несколько, ядро само меряет задержку и держит
     // лучший, переключаясь без разрыва живых соединений.
-    bool start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings);
+    // failover: это не автовыбор, а выбранный сервер и запасные за ним (страховка).
+    bool start(const std::vector<Server>& servers, const Routing& routing, const Settings& settings,
+               bool failover = false, const Server* relay = nullptr);
     bool start(const Server& server, const Routing& routing, const Settings& settings) {
         return start(std::vector<Server>{ server }, routing, settings);
     }
@@ -41,7 +44,9 @@ public:
     // waitForApi: дождаться ответа локального api ядра, прежде чем сказать "подключено".
     // Для конфигов без api (глухой туннель, тесты) его надо выключать, иначе ждем впустую.
     // apiPort нужен только вместе с waitForApi: по нему и стучимся
-    bool startWithConfig(const std::string& config, bool waitForApi = false, int apiPort = 0);
+    // secret — если в конфиге api закрыт секретом, без него готовность не дождаться
+    bool startWithConfig(const std::string& config, bool waitForApi = false, int apiPort = 0,
+                         const std::string& secret = std::string());
     // Внутренний перезапуск сохраняет WFP; явное отключение снимает свои фильтры.
     bool stop(bool releaseGuard = true);
     // Кеш владения для UI, без синхронных запросов к BFE на каждом кадре.
@@ -52,13 +57,19 @@ public:
 
     // порт локального api выбирается при запуске, статистика читает его отсюда
     int apiPort() const { return apiPort_.load(); }
+    // секрет того же api, новый на каждый запуск
+    std::string apiSecret() const;
+    // Теги выходов страховки в порядке предпочтения: выбранный сервер и запасные.
+    // Пусто — обычный запуск без страховки.
+    std::vector<std::string> failoverTags() const;
     std::string message() const;
     // закрылось ли ядро само в прошлый раз, или пришлось прибивать
     bool stoppedGracefully() const { return gracefulStop_.load(); }
 
 private:
+    // bridge — серверы через Xray: его поднимаем после остановки старого ядра и до нового.
     bool startConfig(const std::string& config, bool waitForApi, int apiPort, int proxyPort,
-                     const std::wstring& guardedTun = {});
+                     const std::wstring& guardedTun = {}, const XrayConfig::Bridge* bridge = nullptr);
     void restoreOwnedProxy();
     void setState(VpnState state, const std::string& message);
     void watch();
@@ -74,11 +85,15 @@ private:
 
     mutable std::mutex mutex_;
     std::string message_;
+    std::string apiSecret_;
+    std::vector<std::string> failoverTags_;
     std::function<void(VpnState, const std::string&)> callback_;
 
     HANDLE process_ = nullptr;
     HANDLE job_ = nullptr;
     HANDLE logFile_ = nullptr;
+    // Живёт ровно столько, сколько ядро: closeProcess гасит обоих.
+    XraySidecar xray_;
     std::thread watcher_;
     std::atomic<bool> stopping_{ false };
     std::atomic<bool> gracefulStop_{ false };

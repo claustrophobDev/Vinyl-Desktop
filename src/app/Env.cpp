@@ -153,7 +153,7 @@ std::vector<NET_LUID> defaultRoutes() {
 }
 
 void readAdapters(Snapshot& out) {
-    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
     std::vector<unsigned char> buffer(32768);
     ULONG size = (ULONG)buffer.size();
     IP_ADAPTER_ADDRESSES* list = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
@@ -177,6 +177,13 @@ void readAdapters(Snapshot& out) {
         adapter.gateway = std::any_of(routed.begin(), routed.end(), [&](const NET_LUID& luid) {
             return luid.Value == item->Luid.Value;
         });
+        for (auto* gateway = item->FirstGatewayAddress; gateway; gateway = gateway->Next) {
+            const auto* address = gateway->Address.lpSockaddr;
+            if (address && address->sa_family == AF_INET) {
+                adapter.gatewayV4 = reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr;
+                break;
+            }
+        }
 
         if (adapter.up && adapter.link != Link::Loopback) {
             for (const IP_ADAPTER_UNICAST_ADDRESS* address = item->FirstUnicastAddress;
@@ -417,7 +424,10 @@ std::vector<Check> preflight(const Snapshot& snapshot, bool tunnelMode,
 }
 
 std::vector<Check> checkConnection(bool tunnelMode, const std::wstring& selectedInterface) {
-    const Snapshot snapshot = take();
+    return checkConnection(take(), tunnelMode, selectedInterface);
+}
+
+std::vector<Check> checkConnection(const Snapshot& snapshot, bool tunnelMode, const std::wstring& selectedInterface) {
     const auto filePresent = [](const std::wstring& path) {
         const DWORD attributes = GetFileAttributesW(path.c_str());
         return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;

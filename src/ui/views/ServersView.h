@@ -18,6 +18,8 @@ private:
     size_t found_ = 0;
     void drawRow(ViewContext& c, D2D1_RECT_F r, const Server& server, int index, bool selected, int ping);
     void drawEmpty(ViewContext& c, D2D1_RECT_F area);
+    // sub пустой у группы "добавлены вручную": у неё нет ни меню, ни обновления
     float drawGroupHeader(ViewContext& c, D2D1_RECT_F area, float y, const std::wstring& title,
-                          const std::wstring& info, int subIndex);
+                          const std::wstring& info, int subIndex, const Subscription* sub = nullptr,
+                          D2D1_COLOR_F infoColor = theme::textMuted);
 };

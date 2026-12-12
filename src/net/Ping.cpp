@@ -8,6 +8,7 @@
 #include <atomic>
 #include "core/Text.h"
 #include <chrono>
+#include <memory>
 #include <thread>
 
 namespace ping {
@@ -26,14 +27,18 @@ void ensureWinsock() {
     (void)once;
 }
 
-} // namespace
+using Clock = std::chrono::steady_clock;
+using Addresses = std::unique_ptr<ADDRINFOEXW, decltype(&FreeAddrInfoExW)>;
 
-int tcp(const std::string& host, int port, int timeoutMs, const std::atomic<bool>* cancel) {
+bool interrupted(const std::atomic<bool>* cancel, Clock::time_point deadline) {
+    return (cancel && cancel->load()) || Clock::now() >= deadline;
+}
+
+Addresses lookup(const std::string& host, const wchar_t* service, Clock::time_point deadline,
+                 const std::atomic<bool>* cancel) {
     ensureWinsock();
-    const auto started = std::chrono::steady_clock::now();
-    const auto deadline = started + std::chrono::milliseconds(timeoutMs);
-    auto cancelled = [&] { return (cancel && cancel->load()) || std::chrono::steady_clock::now() >= deadline; };
-    if (host.empty() || port < 1 || port > 65535 || cancelled()) return kTimeout;
+    Addresses result(nullptr, FreeAddrInfoExW);
+    if (host.empty() || interrupted(cancel, deadline)) return result;
 
     ADDRINFOEXW hints = {};
     hints.ai_family = AF_UNSPEC;
@@ -42,16 +47,17 @@ int tcp(const std::string& host, int port, int timeoutMs, const std::atomic<bool
     PADDRINFOEXW list = nullptr;
     OVERLAPPED lookup = {};
     lookup.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!lookup.hEvent) return kTimeout;
+    if (!lookup.hEvent) return result;
     HANDLE cancelLookup = nullptr;
+    const int timeoutMs = static_cast<int>(std::max(1ll,
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count()));
     timeval timeout = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
     const std::wstring hostname = text::wide(host);
-    const std::wstring service = std::to_wstring(port);
-    int resolved = GetAddrInfoExW(hostname.c_str(), service.c_str(), NS_DNS, nullptr, &hints,
+    int resolved = GetAddrInfoExW(hostname.c_str(), service, NS_DNS, nullptr, &hints,
                                   &list, &timeout, &lookup, nullptr, &cancelLookup);
     if (resolved == WSA_IO_PENDING) {
         while (WaitForSingleObject(lookup.hEvent, 25) == WAIT_TIMEOUT) {
-            if (cancelled()) {
+            if (interrupted(cancel, deadline)) {
                 GetAddrInfoExCancel(&cancelLookup);
                 // OVERLAPPED и адреса принадлежат WinSock до завершения отмены.
                 WaitForSingleObject(lookup.hEvent, INFINITE);
@@ -61,13 +67,26 @@ int tcp(const std::string& host, int port, int timeoutMs, const std::atomic<bool
         resolved = GetAddrInfoExOverlappedResult(&lookup);
     }
     CloseHandle(lookup.hEvent);
-    if (resolved != 0 || !list || cancelled()) {
-        if (list) FreeAddrInfoExW(list);
-        return kTimeout;
-    }
+    result.reset(list);
+    if (resolved != 0 || interrupted(cancel, deadline)) result.reset();
+    return result;
+}
+
+} // namespace
+
+bool resolves(const std::string& host, int timeoutMs, const std::atomic<bool>* cancel) {
+    return static_cast<bool>(lookup(host, nullptr, Clock::now() + std::chrono::milliseconds(timeoutMs), cancel));
+}
+
+int tcp(const std::string& host, int port, int timeoutMs, const std::atomic<bool>* cancel) {
+    if (port < 1 || port > 65535) return kTimeout;
+    const auto started = Clock::now();
+    const auto deadline = started + std::chrono::milliseconds(timeoutMs);
+    const auto service = std::to_wstring(port);
+    const auto addresses = lookup(host, service.c_str(), deadline, cancel);
 
     int result = kTimeout;
-    for (auto* item = list; item && !cancelled(); item = item->ai_next) {
+    for (auto* item = addresses.get(); item && !interrupted(cancel, deadline); item = item->ai_next) {
         SOCKET sock = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
         if (sock == INVALID_SOCKET) continue;
         u_long nonBlocking = 1;
@@ -75,7 +94,7 @@ int tcp(const std::string& host, int port, int timeoutMs, const std::atomic<bool
         int connected = connect(sock, item->ai_addr, static_cast<int>(item->ai_addrlen));
         int error = connected == 0 ? 0 : WSAGetLastError();
         bool ready = connected == 0;
-        while (!ready && error == WSAEWOULDBLOCK && !cancelled()) {
+        while (!ready && error == WSAEWOULDBLOCK && !interrupted(cancel, deadline)) {
             fd_set writable, failed;
             FD_ZERO(&writable);
             FD_ZERO(&failed);
@@ -90,14 +109,13 @@ int tcp(const std::string& host, int port, int timeoutMs, const std::atomic<bool
                 break;
             }
         }
-        if (ready && !cancelled()) {
-            const auto elapsed = std::chrono::steady_clock::now() - started;
+        if (ready && !interrupted(cancel, deadline)) {
+            const auto elapsed = Clock::now() - started;
             result = std::max(1, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
         }
         closesocket(sock);
         if (result != kTimeout) break;
     }
-    FreeAddrInfoExW(list);
     return result;
 }
 void all(const std::vector<Server>& servers, const std::function<void(std::string, int)>& onResult,

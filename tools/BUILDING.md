@@ -15,7 +15,9 @@ ctest --test-dir build-release --output-on-failure
 
 Для компиляции без загрузки ядра и драйвера у `bootstrap-deps.ps1` есть `-HeadersOnly`.
 Без ядра рядом часть интеграционных тестов пропускается; это не подтверждает их успешное прохождение.
-Подготовка зависимостей закрепляет nlohmann/json 3.11.3, sing-box 1.14.0 и Wintun 0.14.1.
+Подготовка зависимостей закрепляет nlohmann/json 3.11.3, sing-box 1.14.0, Xray 26.10.21 и Wintun 0.14.1.
+Xray нужен для серверов REALITY, XHTTP, mKCP и VLESS Encryption; из его архива берутся
+`xray.exe` и `LICENSE`, geoip/geosite не нужны — маршрутизирует sing-box.
 Новые загрузки проверяются по SHA-256 до распаковки. Существующие каталоги ядер
 сохраняются; для проверки с нуля используйте отдельный `-Deps` и отдельный `-Build`.
 
@@ -33,7 +35,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/pack.ps1 -Architecture
 `-Build` позволяет выбрать другую папку, но нельзя использовать один CMake cache для
 двух архитектур. При несовместимом cache скрипт откажется продолжать и сохранит файлы.
 
-`pack.ps1` проверяет архитектуру самого Vinyl, деинсталлятора, sing-box и Wintun до
+`pack.ps1` проверяет архитектуру самого Vinyl, деинсталлятора, sing-box, Xray и Wintun до
 изменения выходной папки. Флаг `-NoBuild` эту проверку не отключает. Манифест Windows
 получает архитектуру целевого компилятора, а не машины сборки. `-NoSign` предназначен
 для локальной проверки: такую упаковку нельзя описывать как подписанный релиз.
@@ -53,5 +55,6 @@ build-release/vinyl_render_tests.exe --screenshots outputs/screenshots
 
 - [nlohmann/json v3.11.3](https://github.com/nlohmann/json/releases/tag/v3.11.3)
 - [sing-box v1.14.0](https://github.com/SagerNet/sing-box/releases/tag/v1.14.0), [digest файлов в GitHub API](https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.0)
+- [Xray-core v26.10.21](https://github.com/XTLS/Xray-core/releases/tag/v26.10.21), контрольные суммы — файлы `.dgst` рядом с архивами релиза
 - [Wintun 0.14.1](https://www.wintun.net/)
 - [Параметры vcvarsall Microsoft](https://learn.microsoft.com/en-us/cpp/build/building-on-the-command-line?view=msvc-170#vcvarsall-syntax)

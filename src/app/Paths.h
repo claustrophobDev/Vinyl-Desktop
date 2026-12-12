@@ -19,6 +19,13 @@ std::wstring coreDir();
 // когда гитхаб недоступен
 std::wstring geoDir();      // папка core, рядом с sing-box лежит wintun.dll
 std::wstring coreExe();      // sing-box.exe
+// Xray рядом с sing-box: для REALITY, XHTTP, mKCP и подобных серверов
+std::wstring xrayExe();      // core\xray.exe
+std::wstring xrayConfigFile();
+std::wstring xrayLogFile();
+// Профили маршрутов: кеш баз провайдера и собранные из них наборы, по папке на профиль
+std::wstring routingDir();                               // data\routing
+std::wstring routingProfileDir(const std::string& name); // data\routing\<хеш имени>
 
 void ensureDataDir();
 

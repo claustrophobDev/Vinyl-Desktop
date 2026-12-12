@@ -16,6 +16,8 @@ const int kUdp = -2;       // протокол по udp, обычным пинг
 int tcp(const std::string& host, int port, int timeoutMs = 2500,
         const std::atomic<bool>* cancel = nullptr);
 
+bool resolves(const std::string& host, int timeoutMs, const std::atomic<bool>* cancel);
+
 // гоняет все серверы в несколько потоков, колбек зовется из чужого потока.
 // cancel нужен чтобы не ждать всю очередь при выходе из программы
 void all(const std::vector<Server>& servers, const std::function<void(std::string, int)>& onResult,

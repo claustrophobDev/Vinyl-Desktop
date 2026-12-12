@@ -8,8 +8,12 @@ namespace processes {
 
 struct Item {
     std::string exe;     // chrome.exe, в нижнем регистре
-    std::wstring title;  // как показать человеку
+    std::wstring title;  // как показать человеку: описание из exe, иначе имя файла
+    std::wstring path;   // полный путь, если система его дала: по нему берём значок
 };
+
+// "Google Chrome" из ресурсов exe; пусто, если описания нет
+std::wstring describeFile(const std::wstring& path);
 
 // только имена, без системного мусора, отсортировано и без повторов
 std::vector<Item> running();

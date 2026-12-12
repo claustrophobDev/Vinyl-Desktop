@@ -47,11 +47,11 @@ function Invoke-Tool([scriptblock]$Call) {
     }
 }
 
-function Invoke-Notes([string]$Name, [string]$ExpectedError = '') {
+function Invoke-Notes([string]$Name, [string]$ExpectedError = '', [switch]$Unsigned) {
     $out = Join-Path $fixture 'notes.md'
     if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out }
     $sums = Join-Path $fixture 'SHA256SUMS.txt'
-    $error_ = Invoke-Tool { & $notesTool -Root $fixture -Version '2.0.0' -Sums $sums -Out $out }
+    $error_ = Invoke-Tool { & $notesTool -Root $fixture -Version '2.0.0' -Sums $sums -Out $out -Unsigned:$Unsigned }
     if ($ExpectedError) {
         if (-not $error_.Contains($ExpectedError)) { throw "${Name}: ожидался отказ '$ExpectedError', получено '$error_'" }
     } elseif ($error_) {
@@ -88,6 +88,12 @@ try {
     Assert-True 'строки arm64 в таблице нет' (-not $notes.Contains('| ARM64 |'))
     # пункты списков во всём тексте только из CHANGELOG: сайт считает их изменениями
     Assert-True 'других пунктов нет' ((@($lines | Where-Object { $_ -match '^\s*[-*]\s' })).Count -eq 2)
+    Assert-True 'подписанный выпуск называет подпись' ($notes.Contains('подписаны самоподписанным сертификатом'))
+
+    # --- без подписи: подпись не обещаем ни в тексте, ни в обновлении ---
+    $notes = Invoke-Notes 'без подписи' -Unsigned
+    Assert-True 'без подписи так и сказано' ($notes.Contains('в этом выпуске без подписи'))
+    Assert-True 'подпись не обещана' (-not $notes.Contains('подписаны самоподписанным') -and -not $notes.Contains('сумму и подпись'))
 
     # --- с arm64 ---
     Write-Fixture $goodLog "$hashMain  Vinyl-2.0.0.zip`n$hashArm  Vinyl-2.0.0-arm64.zip`n"
