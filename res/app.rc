@@ -1,4 +1,6 @@
+#pragma code_page(65001)
 #include <windows.h>
+#include "../src/ui/ReportDialogIds.h"
 
 // иконка приложения, она же в трее
 1 ICON "vinyl.ico"
@@ -31,3 +33,16 @@ END
 // манифест вшиваем ресурсом, а не ключами линковщика: с /MANIFEST:EMBED и
 // /MANIFESTUAC:NO обертка cmake оставляет mt.exe без входных файлов (c10100a7)
 1 RT_MANIFEST "app.manifest"
+
+IDD_VINYL_REPORT DIALOGEX 0, 0, 358, 216
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Отчёт для поддержки"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Проверьте текст перед копированием. Отчёт никуда не отправляется.", IDC_VINYL_REPORT_NOTE, 9, 10, 340, 18
+    EDITTEXT       IDC_VINYL_REPORT_TEXT, 9, 30, 340, 143,
+                   ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX   "Добавить сводку журналов", IDC_VINYL_REPORT_JOURNALS, 9, 179, 225, 14, WS_TABSTOP
+    PUSHBUTTON     "Скопировать", IDC_VINYL_REPORT_COPY, 196, 195, 73, 15
+    DEFPUSHBUTTON  "Закрыть", IDCANCEL, 276, 195, 73, 15
+END

@@ -1,4 +1,5 @@
 #include "vpn/Stats.h"
+#include "vpn/ConnectionRoute.h"
 
 #include <algorithm>
 #include <chrono>
@@ -403,12 +404,7 @@ void TrafficStats::loop() {
                             const std::string path = meta->value("processPath", std::string());
                             entry.process = text::afterLast(path, '\\');
                         }
-                        auto chains = item.find("chains");
-                        if (chains != item.end() && chains->is_array() && !chains->empty()) {
-                            // цепочка идет от последнего звена к первому, наружу смотрит нулевое
-                            const Json& first = (*chains)[0];
-                            if (first.is_string()) entry.outbound = first.get<std::string>();
-                        }
+                        entry.route = connectionRoute(item);
                         entry.rule = item.value("rule", std::string());
                         entry.download = std::max(0ll, item.value("download", 0ll));
                         entry.upload = std::max(0ll, item.value("upload", 0ll));

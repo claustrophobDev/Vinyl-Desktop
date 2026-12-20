@@ -5,19 +5,18 @@
 
 #include "app/Env.h"
 #include "data/Models.h"
+#include "vpn/Tunnel.h"
 
-// Отчёт для поддержки провайдера. Отвечает на вопрос "почему не работает" без
-// переписки на десять сообщений, и при этом не раскрывает ничего лишнего: ключи,
-// ссылки подписок, адреса и сайты, которые человек открывал, вычищаются до копирования.
+// Отчёт собирается из разрешённых полей, без исходных строк журнала.
 namespace report {
 
 struct Input {
     std::string version;
     AppState state;
-    std::string connection;        // "подключено", "ошибка" и так далее
-    std::string lastError;
+    VpnState connection = VpnState::Stopped;
+    bool hadError = false;
     std::vector<env::Check> checks;
-    std::vector<std::string> machine;   // env::describe
+    env::Snapshot machine;
     std::vector<std::string> appLog;    // последние строки, новые снизу
     std::vector<std::string> coreLog;
     std::vector<std::string> xrayLog;   // пусто, если Xray не запускался
@@ -25,7 +24,7 @@ struct Input {
     bool unreachable = false;
 };
 
-std::string build(const Input& input);
+std::string build(const Input& input, bool includeJournal = false);
 
 // Чистка одной строки: ссылки любых схем, UUID, IP-адреса и имена сайтов заменяются
 // метками. Имена наших файлов (vinyl.log, sing-box.exe) остаются: по ним видно, о чём речь.

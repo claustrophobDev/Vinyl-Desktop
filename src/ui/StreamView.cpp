@@ -38,7 +38,6 @@ std::vector<LiveConnection> mask(std::vector<LiveConnection> items) {
     for (auto& item : items) {
         item.host = "Адрес скрыт";
         item.process = "";
-        item.outbound = item.outbound == "proxy" ? "proxy" : "direct";
         item.rule.clear();
     }
     return items;

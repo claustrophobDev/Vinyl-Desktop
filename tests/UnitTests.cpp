@@ -1233,13 +1233,30 @@ void testReport() {
     sub.id = "x";
     sub.url = "https://panel.example/sub/very-secret";
     input.state.subscriptions.push_back(sub);
-    input.connection = "подключено";
-    input.lastError = "dial tcp 198.51.100.4:443: i/o timeout";
-    input.appLog = { "20:01:02  сервер host.example:443" };
-    const std::string text = report::build(input);
-    CHECK(text.find("very-secret") == std::string::npos && text.find("host.example") == std::string::npos);
-    CHECK(text.find("198.51.100.4") == std::string::npos && text.find("Мой сервер") == std::string::npos);
-    CHECK(text.find("Серверы: 1") != std::string::npos && text.find("1.12.0") != std::string::npos);
+    input.connection = VpnState::Running;
+    input.hadError = true;
+    input.machine.arch = L"x64";
+    input.machine.systemProxyServer = L"hidden-proxy";
+    input.machine.windows = L"private-machine";
+    input.machine.dns = { L"private-dns" };
+    input.checks = { { "core_missing", env::Severity::Error, env::Action::None, L"private-title", L"private-detail" },
+                     { "private-code", env::Severity::Warning, env::Action::None, L"private-check", L"" } };
+    input.appLog = { "timeout https://test.invalid/path?token=secret-query",
+                     "Authorization: Bearer secret-bearer", R"(can't read C:\Users\private-person\private.log)",
+                     "server [2001:db8::1]:443", "dns 198.51.100.4 server host.example" };
+    const auto shortReport = report::build(input);
+    const auto extraReport = report::build(input, true);
+    CHECK(shortReport.find("Сводка по последним строкам") == std::string::npos);
+    CHECK(extraReport.find("тайм-аут/обрыв 1, DNS 1, прочее 3") != std::string::npos);
+    CHECK(shortReport.find("Не найдено ядро подключения") != std::string::npos);
+    for (const auto* output : { &shortReport, &extraReport }) {
+        for (const auto* excluded : { "very-secret", "host.example", "198.51.100.4", "2001:db8",
+                                      "Мой сервер", "test.invalid", "secret-query", "secret-bearer",
+                                      "private-", "hidden-proxy" }) {
+            CHECK(output->find(excluded) == std::string::npos);
+        }
+        CHECK(output->find("Серверы: 1") != std::string::npos && output->find("1.12.0") != std::string::npos);
+    }
 }
 
 void testDeepLinks() {
@@ -1409,7 +1426,7 @@ void testUpdate() {
         return update::parseRelease(payload.dump(), "1.10.0", arch);
     };
     const auto result = parse(release);
-    CHECK(result.found && result.version == "1.11.0");
+    CHECK(result.found && result.state == update::CheckState::Available && result.version == "1.11.0");
     CHECK(result.url == base + "tag/v1.11.0");
     // Для установки в один клик нужен адрес архива и файл сумм того же выпуска.
     // Без сумм обновляем только вручную: нечем проверить, что скачалось то самое.
@@ -1430,11 +1447,32 @@ void testUpdate() {
         foreign["assets"].back()["browser_download_url"] = "https://evil.example/SHA256SUMS.txt";
         CHECK(parse(foreign).sumsUrl.empty());
     }
-    CHECK(!parse(release, update::Architecture::Arm64).found);
+    CHECK(parse(release, update::Architecture::Arm64).state == update::CheckState::NoPackage);
     release["assets"].push_back({{"name", "Vinyl-1.11.0-arm64.zip"},
         {"browser_download_url", base + "download/v1.11.0/Vinyl-1.11.0-arm64.zip"}, {"size", 512}, {"state", "uploaded"}});
     CHECK(parse(release, update::Architecture::Arm64).found);
-    CHECK(!update::parseRelease(release.dump(), "1.11.0", update::Architecture::X64).found);
+    const auto same = update::parseRelease(release.dump(), "1.11.0", update::Architecture::X64);
+    CHECK(!same.found && same.state == update::CheckState::Current);
+    CHECK(update::parseRelease(release.dump(), "1.12.0", update::Architecture::X64).state == update::CheckState::Current);
+    Json noArchives = release;
+    noArchives["assets"] = Json::array();
+    CHECK(update::parseRelease(noArchives.dump(), "1.11.0", update::Architecture::X64).state == update::CheckState::Unavailable);
+    EQ(std::string(update::manualCheckMessage(update::CheckState::Current)), "Новых версий нет");
+    EQ(std::string(update::manualCheckMessage(update::CheckState::Unavailable)),
+       "Не удалось проверить обновления. Попробуйте ещё раз");
+    CHECK(update::manualCheckMessage(update::CheckState::Available) == nullptr);
+    CHECK(update::manualCheckMessage(update::CheckState::Cancelled) == nullptr);
+    CHECK(update::manualCheckMessage(update::CheckState::NoPackage) != nullptr);
+    const std::atomic<bool> cancel{true};
+    CHECK(update::check("1.11.0", &cancel).state == update::CheckState::Cancelled);
+
+    update::Info offer;
+    CHECK(update::recordCheck(offer, result) && offer.found);
+    CHECK(!update::recordCheck(offer, result));
+    CHECK(!update::recordCheck(offer, {}) && offer.found);
+    CHECK(update::recordCheck(offer, same) && !offer.found);
+    CHECK(update::recordCheck(offer, result) && offer.found);
+    CHECK(update::recordCheck(offer, parse(noArchives)) && !offer.found);
     for (const auto* flag : {"draft", "prerelease"}) {
         Json bad = release; bad[flag] = true; CHECK(!parse(bad).found);
         bad[flag] = "false"; CHECK(!parse(bad).found);
@@ -1451,7 +1489,7 @@ void testUpdate() {
     }
     Json incomplete = release; incomplete["assets"][0]["state"] = "new"; CHECK(!parse(incomplete).found);
     incomplete["assets"] = Json::array(); CHECK(!parse(incomplete).found);
-    CHECK(!update::parseRelease("not json", "1.10.0", update::Architecture::X64).found);
+    CHECK(update::parseRelease("not json", "1.10.0", update::Architecture::X64).state == update::CheckState::Unavailable);
 }
 
 // --- поле ввода ---
@@ -1605,9 +1643,9 @@ void testFeatures() {
     CHECK(masked.servers[0].id == "test" && masked.servers[0].host != raw.servers[0].host);
     CHECK(masked.servers[0].link.empty() && masked.subscriptions[0].url.empty());
     CHECK(masked.subscriptions[0].name != raw.subscriptions[0].name && masked.subscriptions[0].infoText.empty());
-    const auto traffic = streamview::mask(std::vector<LiveConnection>{{"example.invalid", "private.exe", "proxy", "private", 17, 9}});
+    const auto traffic = streamview::mask(std::vector<LiveConnection>{{"example.invalid", "private.exe", ConnectionRoute::Vpn, "private", 17, 9}});
     CHECK(traffic[0].host != "example.invalid" && traffic[0].process.empty() && traffic[0].rule.empty());
-    CHECK(traffic[0].outbound == "proxy" && traffic[0].download == 17);
+    CHECK(traffic[0].route == ConnectionRoute::Vpn && traffic[0].download == 17);
 }
 
 void testDiagnostics() {

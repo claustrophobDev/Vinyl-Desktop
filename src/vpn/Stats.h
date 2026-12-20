@@ -8,11 +8,13 @@
 #include <thread>
 #include <vector>
 
+enum class ConnectionRoute { Unknown, Vpn, Direct };
+
 // одно живое соединение: что куда идет прямо сейчас
 struct LiveConnection {
     std::string host;      // домен, а если его не узнали — адрес
     std::string process;   // имя exe без пути, ядро подсказывает не всегда
-    std::string outbound;  // proxy или direct
+    ConnectionRoute route = ConnectionRoute::Unknown;
     std::string rule;      // какое правило сработало
     long long download = 0;
     long long upload = 0;

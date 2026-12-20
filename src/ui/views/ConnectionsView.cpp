@@ -12,18 +12,14 @@ namespace {
 
 const float kRowHeight = 54.f;
 
-bool throughTunnel(const LiveConnection& item) {
-    // ядро называет наш прокси одним и тем же тегом во всех конфигах
-    return item.outbound == "proxy";
-}
-
 // "final" и "rule_set" человеку ничего не говорят, переводим на понятное.
 // Ядро отдаёт правило вместе с условием, например "rule_set=geosite-ru => route(direct)",
 // поэтому смотрим на начало строки.
 std::wstring reasonOf(const LiveConnection& item) {
+    if (item.route == ConnectionRoute::Unknown) return {};
     const std::string& rule = item.rule;
     auto starts = [&rule](const char* prefix) { return rule.rfind(prefix, 0) == 0; };
-    if (rule.empty() || starts("final")) return throughTunnel(item) ? L"по умолчанию" : L"мимо VPN";
+    if (rule.empty() || starts("final")) return item.route == ConnectionRoute::Vpn ? L"по умолчанию" : L"мимо VPN";
     if (rule.find("bank") != std::string::npos || rule.find("gov-ru") != std::string::npos) return L"банки и госуслуги";
     if (starts("rule_set") && rule.find("profile-") != std::string::npos) return L"профиль провайдера";
     if (starts("rule_set")) return L"российские сайты";
@@ -84,12 +80,15 @@ float ConnectionsView::drawEmpty(ViewContext& c, D2D1_RECT_F list, float y, floa
 float ConnectionsView::drawSummary(ViewContext& c, D2D1_RECT_F list, float y, float width) {
     Painter& p = c.p;
     size_t tunnelled = 0;
+    size_t direct = 0;
+    size_t unknown = 0;
     for (const LiveConnection& item : c.connections) {
-        if (throughTunnel(item)) tunnelled++;
+        if (item.route == ConnectionRoute::Vpn) ++tunnelled;
+        else if (item.route == ConnectionRoute::Direct) ++direct;
+        else ++unknown;
     }
-    const size_t direct = c.connections.size() - tunnelled;
 
-    const float cell = width / 3.f;
+    const float cell = width / 4.f;
     const float height = p.dp(78.f);
     const auto band = D2D1::RectF(list.left, y, list.left + width, y + height);
     w::card(c.ui, band);
@@ -97,8 +96,9 @@ float ConnectionsView::drawSummary(ViewContext& c, D2D1_RECT_F list, float y, fl
         {L"Активные", c.connections.size(), theme::text},
         {L"Через VPN", tunnelled, theme::accentBright},
         {L"Напрямую", direct, theme::direct},
+        {L"Не определён", unknown, theme::textSecond},
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const float x = band.left + cell * float(i);
         if (i) p.line(D2D1::Point2F(x, y + p.dp(12.f)), D2D1::Point2F(x, band.bottom - p.dp(12.f)), theme::stroke());
         p.text(values[i].label, Font::LabelMedium,
@@ -142,8 +142,10 @@ float ConnectionsView::drawList(ViewContext& c, D2D1_RECT_F list, float y, float
         const float top = start + rowH * i;
         const auto row = D2D1::RectF(left, top, right, top + rowH);
         const float cy = (row.top + row.bottom) * .5f;
-        const bool viaVpn = throughTunnel(item);
-        const auto tint = viaVpn ? theme::accentBright : theme::direct;
+        const bool viaVpn = item.route == ConnectionRoute::Vpn;
+        const bool direct = item.route == ConnectionRoute::Direct;
+        const auto tint = viaVpn ? theme::accentBright : direct ? theme::direct : theme::textMuted;
+        const wchar_t* route = viaVpn ? L"VPN" : direct ? L"Напрямую" : L"Не определён";
         const int id = ActConnectionBase + static_cast<int>(i);
         const float hover = c.ui.hoverAmount(id);
         if (hover > 0.f) p.round(w::inset(row, p.dp(8.f), p.dp(3.f)), p.dp(12.f), alpha(theme::text, 0.045f * hover));
@@ -156,10 +158,11 @@ float ConnectionsView::drawList(ViewContext& c, D2D1_RECT_F list, float y, float
                theme::text, Align::Left, VAlign::Middle);
         const auto reason = reasonOf(item);
         const auto process = text::wide(item.process);
-        p.text(process.empty() ? reason : process + L" · " + reason, Font::BodyMedium,
+        const auto detail = process.empty() ? reason : reason.empty() ? process : process + L" · " + reason;
+        p.text(detail, Font::BodyMedium,
                D2D1::RectF(dot + p.dp(12.f), cy, routeLeft - p.dp(8.f), cy + p.dp(19.f)),
                theme::textMuted, Align::Left, VAlign::Middle);
-        p.text(viaVpn ? L"VPN" : L"Напрямую", Font::LabelMedium,
+        p.text(route, Font::LabelMedium,
                D2D1::RectF(routeLeft, row.top, received - p.dp(7.f), row.bottom), tint, Align::Left, VAlign::Middle);
         if (wide) {
             p.text(fmt::bytes(item.download), Font::LabelMedium,

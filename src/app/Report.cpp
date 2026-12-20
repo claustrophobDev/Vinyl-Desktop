@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <fstream>
 #include <map>
@@ -88,6 +89,56 @@ std::string classify(const std::string& token) {
 
 std::string onOff(bool value) { return value ? "вкл" : "выкл"; }
 
+const char* status(VpnState value) {
+    switch (value) {
+    case VpnState::Stopped: return "не подключено";
+    case VpnState::Starting: return "подключение";
+    case VpnState::Running: return "подключено";
+    case VpnState::Stopping: return "отключение";
+    case VpnState::Error: return "не удалось подключиться";
+    }
+    return "не определено";
+}
+
+const char* checkLabel(const std::string& code) {
+    if (code == "interface_unavailable") return "Выбранный интерфейс недоступен";
+    if (code == "interface_is_vinyl") return "Нельзя выбрать адаптер самого Vinyl";
+    if (code == "core_missing") return "Не найдено ядро подключения";
+    if (code == "wintun_missing") return "Не найден драйвер туннеля";
+    if (code == "tunnel_emulated") return "Туннель недоступен в эмуляции";
+    if (code == "vpn_running") return "Запущен другой VPN-клиент";
+    if (code == "tunnel_active") return "В системе активен туннель";
+    if (code == "ipv4_unavailable") return "Не найден адрес IPv4";
+    if (code == "system_proxy") return "В Windows уже настроен прокси";
+    return "Неизвестный результат проверки";
+}
+
+std::string journalSummary(const std::vector<std::string>& lines) {
+    // Не пропускаем неизвестные слова из ядра в отчёт: там могут быть ключи или пути.
+    constexpr std::array<const char*, 6> labels{
+        "тайм-аут/обрыв", "DNS", "доступ/права", "подключение", "ошибка", "прочее"
+    };
+    std::array<size_t, labels.size()> counts{};
+    for (const auto& line : lines) {
+        const auto lower = text::lower(line);
+        const auto has = [&](const char* value) { return lower.find(value) != std::string::npos; };
+        if (has("timeout") || has("timed out") || has("обрыв") || has("тайм-аут")) ++counts[0];
+        else if (has("dns")) ++counts[1];
+        else if (has("access denied") || has("permission") || has("отказано в доступе")) ++counts[2];
+        else if (has("connect") || has("подключ")) ++counts[3];
+        else if (has("error") || has("ошиб")) ++counts[4];
+        else ++counts[5];
+    }
+    if (lines.empty()) return "нет записей";
+    std::string text;
+    for (size_t i = 0; i < labels.size(); ++i) {
+        if (!counts[i]) continue;
+        if (!text.empty()) text += ", ";
+        text += std::string(labels[i]) + " " + std::to_string(counts[i]);
+    }
+    return text;
+}
+
 } // namespace
 
 std::string scrub(const std::string& line) {
@@ -112,11 +163,17 @@ std::vector<std::string> tail(const std::wstring& path, size_t count) {
     std::ifstream in(path.c_str(), std::ios::binary | std::ios::ate);
     if (!in) return lines;
     const std::streamoff size = in.tellg();
+    if (size <= 0) return lines;
     const std::streamoff start = std::max<std::streamoff>(0, size - 96 * 1024);
     in.seekg(start);
-    std::string line;
-    if (start > 0) std::getline(in, line);
-    while (std::getline(in, line)) {
+    if (!in) return lines;
+    // Журнал может расти, пока его читаем. Берём только байты первого снимка.
+    std::string bytes(static_cast<size_t>(size - start), '\0');
+    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<size_t>(in.gcount()));
+    auto parts = text::split(bytes, '\n');
+    for (size_t row = start > 0 ? 1 : 0; row < parts.size(); ++row) {
+        const auto& line = parts[row];
         std::string clean;
         for (size_t i = 0; i < line.size(); ++i) {
             if (line[i] == '\x1b') {
@@ -131,7 +188,7 @@ std::vector<std::string> tail(const std::wstring& path, size_t count) {
     return lines;
 }
 
-std::string build(const Input& input) {
+std::string build(const Input& input, bool includeJournal) {
     std::string out;
     auto add = [&out](const std::string& line) { out += line + "\r\n"; };
     SYSTEMTIME now = {};
@@ -139,20 +196,22 @@ std::string build(const Input& input) {
     char stamp[40] = {};
     sprintf_s(stamp, "%04d-%02d-%02d %02d:%02d", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
 
-    add("Отчёт Vinyl " + input.version + " для поддержки");
+    const bool versionKnown = !input.version.empty() && input.version.size() <= 24 &&
+        std::all_of(input.version.begin(), input.version.end(), [](char c) { return (c >= '0' && c <= '9') || c == '.'; });
+    add("Отчёт Vinyl" + (versionKnown ? " " + input.version : std::string()) + " для поддержки");
     add(std::string("Создан: ") + stamp);
-    add("Ключи, ссылки подписок, адреса и сайты заменены метками.");
+    add("Без адресов, подписок, имён устройств и текста журналов.");
     add("");
-    std::string connection = "Подключение: " + input.connection;
+    std::string connection = std::string("Подключение: ") + status(input.connection);
     if (input.unreachable) connection += ", через сервер ничего не проходит";
     else if (input.latency > 0) connection += ", задержка через сервер " + std::to_string(input.latency) + " мс";
     add(connection);
-    if (!input.lastError.empty()) add("Последняя ошибка: " + scrub(input.lastError));
+    if (input.hadError) add("При подключении была ошибка.");
     if (!input.checks.empty()) {
         add("Проверка перед подключением:");
         for (const env::Check& check : input.checks) {
             add("  [" + std::string(check.severity == env::Severity::Error ? "ошибка" : "предупреждение") + "] " +
-                check.code + ": " + scrub(text::narrow(check.title)));
+                checkLabel(check.code));
         }
     }
 
@@ -194,19 +253,18 @@ std::string build(const Input& input) {
         ", не поддерживаются " + std::to_string(unsupported) + ")" + (list.empty() ? "" : "; " + list));
     add("Выбран: " + std::string(input.state.selectedId == kAutoServerId ? "автовыбор" : "конкретный сервер"));
 
+    const auto& machine = input.machine;
+    const char* arch = machine.arch == L"arm64" ? "ARM64" : machine.arch == L"x64" ? "x64" : "не определена";
     add("");
-    add("Машина:");
-    for (const std::string& line : input.machine) add("  " + scrub(line));
-    add("");
-    add("Журнал программы:");
-    for (const std::string& line : input.appLog) add("  " + scrub(line));
-    add("");
-    add("Журнал ядра:");
-    for (const std::string& line : input.coreLog) add("  " + scrub(line));
-    if (!input.xrayLog.empty()) {
+    add("Windows: " + std::string(arch) + (machine.emulated ? ", эмуляция" : "") +
+        ", права администратора " + onOff(machine.admin) + ", IPv4 " + onOff(machine.ipv4) +
+        ", IPv6 " + onOff(machine.ipv6) + ", системный прокси " + onOff(machine.systemProxy));
+    if (includeJournal) {
         add("");
-        add("Журнал Xray:");
-        for (const std::string& line : input.xrayLog) add("  " + scrub(line));
+        add("Сводка по последним строкам журналов:");
+        add("  Программа: " + journalSummary(input.appLog));
+        add("  Ядро: " + journalSummary(input.coreLog));
+        if (!input.xrayLog.empty()) add("  Xray: " + journalSummary(input.xrayLog));
     }
     return out;
 }

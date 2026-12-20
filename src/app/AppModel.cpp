@@ -1046,18 +1046,15 @@ void AppModel::checkUpdate(bool manual) {
             std::lock_guard<std::mutex> lock(mutex_);
             checkingUpdate_ = false;
             if (stopping_.load()) return;
-            if (info.found && info.version != updateVersion_) {
-                // вышла ещё более новая, чем уже скачанная: прежняя подготовка не годится
+            if (update::recordCheck(updateInfo_, info)) {
+                // Начатая загрузка больше не может вернуть старое предложение.
+                ++updateRevision_;
                 updateStaged_.clear();
-                updateProgress_ = -1;
-            }
-            if (info.found) {
-                updateVersion_ = info.version;
-                updateUrl_ = info.url;
-                updateInfo_ = info;
             }
         }
-        if (manual && !info.found) say("У вас последняя версия Vinyl");
+        if (manual) {
+            if (const char* message = update::manualCheckMessage(info.state)) say(message);
+        }
         changed();
     })) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1080,34 +1077,51 @@ std::wstring AppModel::updateStaged() const {
     return updateStaged_;
 }
 
+AppModel::PreparedUpdate AppModel::preparedUpdate() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {updateStaged_, updateInfo_.version, updateRevision_};
+}
+
+AppModel::InstallResult AppModel::launchPreparedUpdate(const PreparedUpdate& expected, bool reconnect) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_.load() || expected.path.empty() || expected.path != updateStaged_ ||
+        expected.revision != updateRevision_ || expected.version != updateInfo_.version) return InstallResult::Stale;
+    return updater::launchInstall(expected.path, reconnect) ? InstallResult::Started : InstallResult::Failed;
+}
+
 void AppModel::downloadUpdate() {
     update::Info info;
+    std::uint64_t revision = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_.load() || !updateInfo_.found || updateProgress_ >= 0 || !updateStaged_.empty()) return;
         info = updateInfo_;
+        revision = updateRevision_;
         updateProgress_ = 0;
     }
     if (updateWorker_.joinable()) updateWorker_.join();
     changed();
     try {
-        updateWorker_ = std::thread([this, info] {
+        updateWorker_ = std::thread([this, info, revision] {
             int lastShown = -1;
             const updater::Prepared prepared = updater::prepare(info, &stopping_, [&](int percent) {
                 if (percent == lastShown) return;
                 lastShown = percent;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
+                    if (revision != updateRevision_) return;
                     updateProgress_ = percent;
                 }
                 changed();
             });
+            bool stillOffered = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                stillOffered = revision == updateRevision_;
                 updateProgress_ = -1;
-                if (prepared.ok) updateStaged_ = prepared.stagedDir;
+                if (prepared.ok && stillOffered) updateStaged_ = prepared.stagedDir;
             }
-            if (!prepared.ok && !stopping_.load()) {
+            if (!prepared.ok && stillOffered && !stopping_.load()) {
                 applog::line("обновление не подготовлено: " + prepared.error);
                 say(prepared.error);
             }
@@ -1121,12 +1135,12 @@ void AppModel::downloadUpdate() {
 
 std::string AppModel::updateVersion() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return updateVersion_;
+    return updateInfo_.version;
 }
 
 std::string AppModel::updateUrl() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return updateUrl_;
+    return updateInfo_.url;
 }
 
 void AppModel::toggleFavorite(const std::string& id) {

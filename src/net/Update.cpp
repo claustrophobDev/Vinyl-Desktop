@@ -76,7 +76,8 @@ Info parseRelease(const std::string& body, const std::string& currentVersion, Ar
             !root.contains("tag_name") || !root["tag_name"].is_string()) return {};
         const std::string tag = root["tag_name"].get<std::string>();
         std::array<unsigned, 3> numbers{};
-        if (tag != text::trim(tag) || !parts(tag, numbers, true) || !isNewer(tag, currentVersion)) return {};
+        std::array<unsigned, 3> current{};
+        if (tag != text::trim(tag) || !parts(tag, numbers, true) || !parts(currentVersion, current)) return {};
         const std::string version = std::to_string(numbers[0]) + "." + std::to_string(numbers[1]) + "." + std::to_string(numbers[2]);
         const std::string archive = "Vinyl-" + version + (architecture == Architecture::Arm64 ? "-arm64.zip" : ".zip");
         const std::string release = "https://github.com/" + std::string(kRepository) + "/releases/";
@@ -98,7 +99,17 @@ Info parseRelease(const std::string& body, const std::string& currentVersion, Ar
             }
             if (uploaded(asset, "SHA256SUMS.txt", sumsExpected)) out.sumsUrl = sumsExpected;
         }
-        if (!out.found) return {};
+        if (numbers <= current) {
+            // Пустой или неподтверждённый выпуск не доказывает, что обновлений нет.
+            Info checked;
+            if (out.found) checked.state = CheckState::Current;
+            return checked;
+        }
+        if (!out.found) {
+            out.state = CheckState::NoPackage;
+            return out;
+        }
+        out.state = CheckState::Available;
         out.version = version;
         out.url = release + "tag/" + tag;
         out.archiveName = archive;
@@ -111,8 +122,38 @@ Info parseRelease(const std::string& body, const std::string& currentVersion, Ar
     return {};
 }
 
+bool recordCheck(Info& offer, const Info& observation) {
+    if (observation.found) {
+        const bool changed = !offer.found || observation.version != offer.version ||
+            observation.archiveUrl != offer.archiveUrl || observation.archiveSize != offer.archiveSize ||
+            observation.sumsUrl != offer.sumsUrl;
+        offer = observation;
+        return changed;
+    }
+    if (offer.found && (observation.state == CheckState::Current || observation.state == CheckState::NoPackage)) {
+        offer = {};
+        return true;
+    }
+    return false;
+}
+
+const char* manualCheckMessage(CheckState state) {
+    switch (state) {
+    case CheckState::Current: return "Новых версий нет";
+    case CheckState::Unavailable: return "Не удалось проверить обновления. Попробуйте ещё раз";
+    case CheckState::NoPackage: return "Есть новый выпуск, но нет подходящего архива для этой Windows";
+    case CheckState::Available:
+    case CheckState::Cancelled: return nullptr;
+    }
+    return nullptr;
+}
+
 Info check(const std::string& currentVersion, const std::atomic<bool>* cancel) {
+    Info cancelled;
+    cancelled.state = CheckState::Cancelled;
+    if (cancel && cancel->load()) return cancelled;
     const http::Response response = http::get(kLatestUrl, cancel, 10000);
+    if (cancel && cancel->load()) return cancelled;
     if (!response.ok) {
         applog::line("проверка обновлений не удалась: " +
                      (response.error.empty() ? "код " + std::to_string(response.status) : response.error));

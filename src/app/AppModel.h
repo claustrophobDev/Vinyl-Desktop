@@ -150,6 +150,14 @@ public:
     void downloadUpdate();
     int updateProgress() const;         // -1 — не качаем, иначе проценты
     std::wstring updateStaged() const;  // папка новой версии, готовой к установке
+    struct PreparedUpdate {
+        std::wstring path;
+        std::string version;
+        std::uint64_t revision;
+    };
+    enum class InstallResult { Started, Stale, Failed };
+    PreparedUpdate preparedUpdate() const;
+    InstallResult launchPreparedUpdate(const PreparedUpdate& expected, bool reconnect);
 
     // после смены маршрутов надо переподключиться чтобы применилось
     bool needReconnect() const { return needReconnect_.load(); }
@@ -227,9 +235,8 @@ private:
     std::string loadNotice_;
     std::string whereAmI_;
     bool checkingWhere_ = false;
-    std::string updateVersion_;
-    std::string updateUrl_;
     update::Info updateInfo_;
+    std::uint64_t updateRevision_ = 0;
     int updateProgress_ = -1;
     std::wstring updateStaged_;
     bool checkingUpdate_ = false;

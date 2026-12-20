@@ -167,9 +167,15 @@ std::string sha256File(const std::wstring& path) {
     if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
         BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0))) {
         std::vector<unsigned char> buffer(256 * 1024);
-        DWORD read = 0;
         bool ok = true;
-        while (ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) && read > 0) {
+        for (;;) {
+            DWORD read = 0;
+            // Ошибка чтения не означает, что дошли до конца скачанного архива.
+            if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)) {
+                ok = false;
+                break;
+            }
+            if (read == 0) break;
             if (!BCRYPT_SUCCESS(BCryptHashData(hash, buffer.data(), read, 0))) { ok = false; break; }
         }
         unsigned char digest[32] = {};

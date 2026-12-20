@@ -18,6 +18,7 @@
 #include "ui/Clipboard.h"
 #include "ui/Format.h"
 #include "ui/Pace.h"
+#include "ui/ReportDialogIds.h"
 #include "ui/StreamView.h"
 #include "ui/views/MiniView.h"
 
@@ -791,15 +792,19 @@ void MainWindow::offerUpdate() {
 }
 
 void MainWindow::installUpdate() {
-    const std::wstring staged = model_.updateStaged();
-    if (staged.empty()) return;
+    const auto staged = model_.preparedUpdate();
+    if (staged.path.empty()) return;
     const bool running = controller_.snapshot().vpn == VpnState::Running;
     ask({ L"Обновление готово",
-          L"Vinyl " + cachedUpdate_ + L" скачан и проверен. Программа закроется на пару секунд и откроется уже новой." +
+          L"Vinyl " + text::wide(staged.version) + L" скачан и проверен. Программа закроется на пару секунд и откроется уже новой." +
               (running ? L" Подключение восстановится само." : L""),
           L"Перезапустить", L"Позже",
-          [this, staged, running] {
-              if (updater::launchInstall(staged, running)) {
+          [this, staged] {
+              const bool reconnect = controller_.snapshot().vpn == VpnState::Running;
+              const auto result = model_.launchPreparedUpdate(staged, reconnect);
+              if (result == AppModel::InstallResult::Stale) {
+                  say("Выпуск изменился. Проверьте обновления ещё раз");
+              } else if (result == AppModel::InstallResult::Started) {
                   // Установщик ждёт нашего выхода. Выходим обычным путём, но не изнутри
                   // обработчика щелчка: он ещё трогает окно после этого колбэка.
                   PostMessageW(hwnd_, WM_VINYL_EXIT, 0, 0);
@@ -2327,23 +2332,76 @@ void MainWindow::showPreflight() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+namespace {
+
+struct ReportPreview {
+    report::Input input;
+    std::wstring text;
+    bool readLogs = false;
+};
+
+void showReportText(HWND dialog, ReportPreview& preview, bool journals) {
+    if (journals && !preview.readLogs) {
+        preview.input.appLog = report::tail(paths::logFile(), 80);
+        preview.input.coreLog = report::tail(paths::coreLogFile(), 60);
+        preview.input.xrayLog = report::tail(paths::xrayLogFile(), 30);
+        preview.readLogs = true;
+    }
+    preview.text = text::wide(report::build(preview.input, journals));
+    const bool displayed = SetDlgItemTextW(dialog, IDC_VINYL_REPORT_TEXT, preview.text.c_str()) != FALSE;
+    EnableWindow(GetDlgItem(dialog, IDC_VINYL_REPORT_COPY), displayed);
+    SendDlgItemMessageW(dialog, IDC_VINYL_REPORT_TEXT, EM_SETSEL, 0, 0);
+}
+
+INT_PTR CALLBACK reportDialog(HWND dialog, UINT message, WPARAM param, LPARAM data) {
+    if (message == WM_INITDIALOG) {
+        auto& preview = *reinterpret_cast<ReportPreview*>(data);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(&preview));
+        showReportText(dialog, preview, false);
+        return TRUE;
+    }
+    if (message == WM_CLOSE) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    auto* preview = reinterpret_cast<ReportPreview*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!preview || message != WM_COMMAND) return FALSE;
+    switch (LOWORD(param)) {
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    case IDC_VINYL_REPORT_JOURNALS:
+        if (HIWORD(param) != BN_CLICKED) return FALSE;
+        showReportText(dialog, *preview, IsDlgButtonChecked(dialog, IDC_VINYL_REPORT_JOURNALS) == BST_CHECKED);
+        return TRUE;
+    case IDC_VINYL_REPORT_COPY:
+        if (HIWORD(param) != BN_CLICKED ||
+            !IsWindowEnabled(GetDlgItem(dialog, IDC_VINYL_REPORT_COPY))) return FALSE;
+        if (clip::put(dialog, preview->text)) EndDialog(dialog, IDC_VINYL_REPORT_COPY);
+        else SetDlgItemTextW(dialog, IDC_VINYL_REPORT_NOTE, L"Буфер обмена занят. Попробуйте скопировать ещё раз.");
+        return TRUE;
+    }
+    return FALSE;
+}
+
+} // namespace
+
 void MainWindow::copyReport() {
     const connection::Snapshot& connection = controller_.snapshot();
-    report::Input input;
+    ReportPreview preview;
+    auto& input = preview.input;
     input.version = install::kVersion;
     input.state = model_.state();
-    input.connection = text::narrow(statusText(connection.vpn));
-    input.lastError = text::narrow(connection.error);
+    input.connection = connection.vpn;
+    input.hadError = !connection.error.empty();
     input.checks = connection.checks;
-    input.machine = env::describe(env::take());
-    input.appLog = report::tail(paths::logFile(), 80);
-    input.coreLog = report::tail(paths::coreLogFile(), 60);
-    input.xrayLog = report::tail(paths::xrayLogFile(), 30);
+    input.machine = env::take();
     input.latency = connection.vpn == VpnState::Running ? controller_.stats().latency() : 0;
     input.unreachable = connection.vpn == VpnState::Running && controller_.stats().unreachable();
-    const std::string text = report::build(input);
-    say(clip::put(hwnd_, text::wide(text)) ? "Отчёт скопирован. Вставьте его в чат поддержки"
-                                           : "Не получилось скопировать отчёт");
+    const INT_PTR result = DialogBoxParamW(inst_, MAKEINTRESOURCEW(IDD_VINYL_REPORT), hwnd_, reportDialog,
+                                           reinterpret_cast<LPARAM>(&preview));
+    if (result == IDC_VINYL_REPORT_COPY) say("Отчёт скопирован");
+    else if (result == -1) say("Не удалось открыть отчёт");
 }
 
 void MainWindow::onConnectionChanged(const connection::Snapshot& snapshot) {
@@ -2627,24 +2685,33 @@ void MainWindow::onClick(int id) {
         if (index >= cachedConnections_.size()) return;
         // снимок строки: пока меню открыто, список соединений обновляется каждую секунду
         const LiveConnection item = cachedConnections_[index];
-        const bool viaVpn = item.outbound == LinkParser::kProxyTag;
+        const bool known = item.route != ConnectionRoute::Unknown;
+        const bool viaVpn = item.route == ConnectionRoute::Vpn;
         const std::string site = SingBoxConfig::siteOf(item.host);
-        std::vector<MenuItem> items = {
-            { site.empty() ? L"У адреса нет имени сайта" : (viaVpn ? L"Пускать " + text::wide(site) + L" напрямую"
-                                                                   : L"Пускать " + text::wide(site) + L" через VPN"),
-              !site.empty() },
-            { item.process.empty() ? L"Программа неизвестна" : (viaVpn ? L"Пускать " + text::wide(item.process) + L" мимо VPN"
-                                                                       : L"Пускать " + text::wide(item.process) + L" через VPN"),
-              !item.process.empty() },
-            { L"" },
-            { L"Скопировать адрес" },
-        };
+        std::vector<MenuItem> items;
+        if (known) {
+            items.push_back({
+                site.empty() ? L"У адреса нет имени сайта" : L"Пускать " + text::wide(site) +
+                    (viaVpn ? L" напрямую" : L" через VPN"),
+                !site.empty()
+            });
+            items.push_back({
+                item.process.empty() ? L"Программа неизвестна" : L"Пускать " + text::wide(item.process) +
+                    (viaVpn ? L" мимо VPN" : L" через VPN"),
+                !item.process.empty()
+            });
+        } else {
+            items.push_back({ L"Маршрут не определён", false });
+        }
+        items.push_back({ L"" });
+        items.push_back({ L"Скопировать адрес" });
         std::string result;
-        switch (popupMenu(hwnd_, items)) {
-        case 1: result = model_.routeSite(item.host, !viaVpn); break;
-        case 2: result = model_.routeApp(item.process, !viaVpn); break;
-        case 4: result = clip::put(hwnd_, text::wide(item.host)) ? "Адрес скопирован" : "Не получилось скопировать"; break;
-        default: break;
+        const UINT action = popupMenu(hwnd_, items);
+        if (action == items.size()) {
+            result = clip::put(hwnd_, text::wide(item.host)) ? "Адрес скопирован" : "Не получилось скопировать";
+        } else if (known) {
+            if (action == 1 && !site.empty()) result = model_.routeSite(item.host, !viaVpn);
+            if (action == 2 && !item.process.empty()) result = model_.routeApp(item.process, !viaVpn);
         }
         if (!result.empty()) say(result);
         refreshCache();

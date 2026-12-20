@@ -115,7 +115,7 @@ bool demoScreenshots(const std::filesystem::path& directory, bool states = false
         LiveConnection connection;
         connection.host = "demo" + std::to_string(i) + ".example.org";
         connection.process = i % 2 ? "telegram.exe" : "firefox.exe";
-        connection.outbound = i % 2 ? "direct" : "proxy";
+        connection.route = i == 0 ? ConnectionRoute::Unknown : i % 2 ? ConnectionRoute::Direct : ConnectionRoute::Vpn;
         connection.rule = i % 2 ? "rule_set" : "final";
         connection.download = (6ll - i) * 1024 * 1024;
         connection.upload = (6ll - i) * 256 * 1024;
@@ -934,7 +934,7 @@ int wmain(int argc, wchar_t** argv) {
             LiveConnection item;
             item.host = "site" + std::to_string(i) + ".example";
             item.process = "chrome.exe";
-            item.outbound = i % 2 ? "proxy" : "direct";
+            item.route = i % 3 == 0 ? ConnectionRoute::Unknown : i % 2 ? ConnectionRoute::Vpn : ConnectionRoute::Direct;
             item.rule = i % 2 ? "final" : "rule_set";
             item.download = (long long)i * 4096;
             item.upload = (long long)i * 512;

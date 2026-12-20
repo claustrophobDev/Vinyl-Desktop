@@ -7,6 +7,8 @@
 // здесь только разбор ответа и адреса файлов выпуска.
 namespace update {
 
+enum class CheckState { Unavailable, Current, Available, NoPackage, Cancelled };
+
 struct Info {
     bool found = false;     // проверка прошла и там действительно версия новее нашей
     std::string version;    // 2.3.0
@@ -19,6 +21,7 @@ struct Info {
     std::string sumsUrl;    // пусто, если в выпуске нет SHA256SUMS.txt — тогда только вручную
     // "Что нового": текст выпуска, обрезанный и без разметки
     std::string notes;
+    CheckState state = CheckState::Unavailable;
 };
 
 enum class Architecture { X64, Arm64 };
@@ -31,6 +34,10 @@ Info parseRelease(const std::string& body, const std::string& currentVersion, Ar
 
 // currentVersion передает вызывающий: слой сети не обязан знать, кто мы такие
 Info check(const std::string& currentVersion, const std::atomic<bool>* cancel = nullptr);
+const char* manualCheckMessage(CheckState state);
+
+// Возвращает true, если прежняя подготовка скачивания больше не подходит.
+bool recordCheck(Info& offer, const Info& observation);
 
 // сравнение по числам, а не по строкам: 2.10.0 новее чем 2.9.3
 bool isNewer(const std::string& candidate, const std::string& current);

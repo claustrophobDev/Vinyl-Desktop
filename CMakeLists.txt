@@ -241,6 +241,11 @@ add_executable(vinyl_guard_tests tests/TrafficGuardTests.cpp)
 target_link_libraries(vinyl_guard_tests PRIVATE vinyl_core)
 add_test(NAME guardpolicy COMMAND vinyl_guard_tests)
 
+add_executable(vinyl_traffic_routes_tests tests/ConnectionRouteTests.cpp src/ui/StreamView.cpp)
+target_compile_options(vinyl_traffic_routes_tests PRIVATE /utf-8)
+target_include_directories(vinyl_traffic_routes_tests PRIVATE src ${VINYL_DEPS_DIR}/nlohmann-json)
+add_test(NAME traffic_routes COMMAND vinyl_traffic_routes_tests)
+
 # Только явная ручная проверка транзакции с ABORT. В обычный ctest не включаем.
 add_executable(vinyl_wfp_smoke tests/TrafficGuardSmoke.cpp)
 target_link_libraries(vinyl_wfp_smoke PRIVATE vinyl_core)
