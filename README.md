@@ -6,13 +6,15 @@ Vinyl — VPN-клиент для Windows, который я пишу на C++. 
 
 ## Скачать
 
-Последняя версия — **1.22.11**.
+[Скачать последний выпуск](https://github.com/claustrophobDev/Vinyl-Releases/releases/latest) | [Все версии](https://github.com/claustrophobDev/Vinyl-Releases/releases)
 
-[Скачать Vinyl](https://github.com/claustrophobDev/Vinyl-Releases/releases/latest) | [Все версии](https://github.com/claustrophobDev/Vinyl-Releases/releases)
+На странице выпуска указано, для каких архитектур есть архивы.
 
 Скачайте ZIP, распакуйте его в отдельную папку и запустите `vinyl.exe`. Для TUN нужны права администратора. В режиме системного прокси они не нужны, но такой режим охватывает только программы, которые используют прокси Windows.
 
-Настройки, подписки и логи хранятся в папке `data` рядом с программой. Серверы и подписки нужно добавлять самостоятельно. Хеш архива можно сверить с `SHA256SUMS.txt` из релиза.
+Настройки, подписки и логи хранятся в папке `data` рядом с программой. Серверы и подписки нужно добавлять самостоятельно.
+
+Перед запуском сверьте хеш ZIP с `SHA256SUMS.txt` из выпуска. [Как проверить архив и что значит предупреждение Windows](https://github.com/claustrophobDev/Vinyl-Releases#проверить-что-скачалось) · [Как обновить Vinyl](https://github.com/claustrophobDev/Vinyl-Releases#обновления)
 
 ## Что есть в Vinyl
 
